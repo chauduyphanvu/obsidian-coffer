@@ -44,7 +44,7 @@ test('create, edit and delete travel between devices', async () => {
   assert.deepEqual(b.snapshot(), a.snapshot());
 });
 
-test('a sync with nothing to do costs two empty reads, and a small edit two writes and one read of the commit before it', async () => {
+test('a sync with nothing to do costs two empty reads, and a small edit one inline write and one read of the commit before it', async () => {
   const { devices: [a, b], net } = setup();
   a.fs.put('a.md', 'x\n');
   await a.sync();
@@ -55,11 +55,11 @@ test('a sync with nothing to do costs two empty reads, and a small edit two writ
   a.fs.put('a.md', 'x\ny\n');
   net.reset();
   await a.sync();
-  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 2, 0]);
+  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 1, 0]);
   net.reset();
   await b.sync();
   assert.equal(b.fs.text('a.md'), 'x\ny\n');
-  assert.equal(net.stats.get, 3);
+  assert.equal(net.stats.get, 2);
 });
 
 test('nothing readable is stored remotely', async () => {
@@ -406,7 +406,7 @@ test('a note removed here for a move elsewhere, then made again under its old na
     list: (prefix, after) => mem.list(prefix, after),
     delete: (key) => mem.delete(key),
   };
-  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock));
+  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock, { inlineCommitBytes: 0 }));
   a.fs.put('note.md', 'kept text\n');
   a.fs.put('other.md', 'first\n');
   await a.sync();
@@ -440,7 +440,7 @@ test('a note moved here and edited elsewhere keeps the edit when the sync that t
     list: (prefix, after) => mem.list(prefix, after),
     delete: (key) => mem.delete(key),
   };
-  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock));
+  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock, { inlineCommitBytes: 0 }));
   a.fs.put('note.md', 'first line\n');
   await a.sync();
   await b.sync();
@@ -483,7 +483,7 @@ test('a move whose new name another device just changed is not committed by halv
     list: (prefix, after) => mem.list(prefix, after),
     delete: (key) => mem.delete(key),
   };
-  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock));
+  const [a, b] = ['A', 'B'].map((n) => new Device(n, net, clock, { inlineCommitBytes: 0 }));
   const move = (d: Device, from: string, to: string) => {
     d.fs.files.set(to, d.fs.files.get(from)!);
     d.fs.files.delete(from);
@@ -714,7 +714,7 @@ test('history includes the version that was current when the retention window be
 });
 
 test('cleanup removes only data that no version inside the retention window needs', async () => {
-  const { devices: [a, b], mem, clock } = setup(['A', 'B'], { snapshotEvery: 2, retentionDays: 7, packMaxBlobBytes: 4096 });
+  const { devices: [a, b], mem, clock } = setup(['A', 'B'], { snapshotEvery: 2, retentionDays: 7, packMaxBlobBytes: 4096, inlineCommitBytes: 0 });
   a.fs.put('keep.md', 'keep\n');
   a.fs.put('old.bin', random(300_000, 1));
   await a.sync();
@@ -750,7 +750,7 @@ test('cleanup removes only data that no version inside the retention window need
 });
 
 test('remote corruption is detected, not written into the vault', async () => {
-  const { devices: [a, b], mem } = setup();
+  const { devices: [a, b], mem } = setup(['A', 'B'], { inlineCommitBytes: 0 });
   a.fs.put('n.md', 'important\n'.repeat(100));
   await a.sync();
   for (const [key, o] of mem.objects) if (key.startsWith('pack/')) o.data[o.data.length >> 1] ^= 0xff;

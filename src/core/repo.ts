@@ -1,16 +1,36 @@
-import { pool, randomBytes, toB64, toHex, utf8 } from './bytes.ts';
+import { equalBytes, pool, randomBytes, toB64, toHex, utf8, utf8Dec } from './bytes.ts';
 import { cutPoints } from './chunker.ts';
 import { deflate, inflate } from './compress.ts';
 import { chunkId, createKeys, digest, keysFromMaster, open, rewrapKeys, seal, unlockKeys, wrapMaster, type KeyHeader, type Keys } from './crypto.ts';
 import { MemberBook, MemberReplay, UnverifiedError, type Member, type MemberChange, type SignedSnapshot } from './members.ts';
+import { errorText } from './text.ts';
 import { putNew, type ChunkParams, type Commit, type Entry, type RemoteStore } from './types.ts';
 import { PackTable, decEntry, encEntry, type WireEntry } from './wire.ts';
 
 const FORMAT = 1;
-/** A vault that may have branches (`lines.ts`). A version from before them refuses it: its cleanup would delete what a branch still reads. */
-export const LINES_FORMAT = 3;
 /** A shared folder with members, whose every change is signed (`members.ts`). A version that reads only format 1 refuses it. */
 export const MEMBER_FORMAT = 2;
+/** A vault that may have branches (`lines.ts`). A version from before them refuses it: its cleanup would delete what a branch still reads. */
+export const LINES_FORMAT = 3;
+/** A vault that supports branches and 1-RTT inline small commits (`flag = 2` commit envelopes). */
+export const INLINE_FORMAT = 4;
+const INLINE_FLAG = 2;
+const INLINE_PACK_RE = /^@log\/\d{12}$/;
+const MAX_INLINE_CACHE_BYTES = 8 << 20;
+
+export const isInlinePack = (id: string): boolean => id.startsWith('@');
+export const packObjectKey = (id: string): string => (isInlinePack(id) ? id.slice(1) : `pack/${id}`);
+
+/** Raised when an `@log/<seq>` inline commit cannot be decrypted/decoded (distinguished from store transport errors). */
+export class InlineCorruptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InlineCorruptError';
+  }
+}
+
+const isVaultFormat = (f: number): boolean => f === FORMAT || f === LINES_FORMAT || f === INLINE_FORMAT;
+const hasLinesFormat = (f: number): boolean => f === LINES_FORMAT || f === INLINE_FORMAT;
 const HEADER_KEY = 'vault.json';
 const PRUNED_KEY = 'pruned';
 /** A member share's plaintext hint for a reader that cannot list: the newest snapshot. Only a hint: the snapshot itself is checked. */
@@ -109,6 +129,20 @@ export interface MemberLog {
   through: number;
 }
 
+/** Shared across `onLine()` repos so upgrades and head-prefix / inline caches stay in sync. */
+interface SharedRepo {
+  header: Header;
+  /** Full storage key -> 13-byte `[flag, 12B nonce]` prefix of commits verified/written in this session. */
+  headPrefixes: Map<string, Uint8Array>;
+  /** `@log/<seq>` -> concatenated sealed inline chunks buffer (LRU bounded by `MAX_INLINE_CACHE_BYTES`). */
+  inlineCache: Map<string, Uint8Array>;
+  inlineCacheBytes: number;
+  /** `@log/<seq>` -> known inline payload length (survives cache eviction for `verify.ts`). */
+  inlineSizes: Map<string, number>;
+}
+
+const HEAD_PREFIX_LEN = 13;
+const MAX_HEAD_PREFIXES = 32;
 /** Beyond this, a chunk is larger than any device should hold in memory at once. */
 const MAX_CHUNK = 64 << 20;
 /** The most a member share's commit, snapshot or other document may unpack to: far more than any vault's needs. */
@@ -128,10 +162,12 @@ export function saneChunks(p: ChunkParams | undefined): boolean {
  * refused before anything is written. Only a missing header gets here: a normal open lists nothing.
  */
 async function refuseOrphans(store: RemoteStore): Promise<void> {
-  for (const prefix of ['log/', 'snap/', 'pack/']) {
-    if ((await store.list(prefix)).length) {
+  const prefixes = ['log/', 'snap/', 'pack/'] as const;
+  const lists = await Promise.all(prefixes.map((prefix) => store.list(prefix)));
+  for (let i = 0; i < prefixes.length; i++) {
+    if (lists[i].length) {
       throw new Error(
-        `The vault key file, vault.json, is missing from storage, though it still holds ${prefix} data. Put it back from a backup or from bucket versioning; ` +
+        `The vault key file, vault.json, is missing from storage, though it still holds ${prefixes[i]} data. Put it back from a backup or from bucket versioning; ` +
           'nothing was written, so no new vault was started beside the old data.',
       );
     }
@@ -204,7 +240,7 @@ export class Repo {
   /** Only a member share caps what a document unpacks to: in a vault or a share of the older kind, only key holders write. */
   private docCap: number;
   /** Shared by every repo made from this one (`onLine`), so that all learn of an upgrade when one reads the key file again. */
-  private shared: { header: Header };
+  private shared: SharedRepo;
   /** The branch this repo reads and writes; undefined for the main line. */
   readonly line?: Line;
   private members?: { book: MemberBook; log: () => MemberLog };
@@ -213,9 +249,9 @@ export class Repo {
   /** Member shares: snapshots found not to verify, left out of `snapshots()`. A device that writes deletes them. */
   readonly forged = new Set<number>();
 
-  private constructor(store: RemoteStore, header: Header, keys: Keys, line?: Line, shared?: { header: Header }) {
+  private constructor(store: RemoteStore, header: Header, keys: Keys, line?: Line, shared?: SharedRepo) {
     this.store = store;
-    this.shared = shared ?? { header };
+    this.shared = shared ?? { header, headPrefixes: new Map(), inlineCache: new Map(), inlineCacheBytes: 0, inlineSizes: new Map() };
     this.line = line;
     this.id = header.id;
     this.chunk = header.chunk;
@@ -224,20 +260,30 @@ export class Repo {
     this.docCap = header.format === MEMBER_FORMAT ? MAX_DOC : Infinity;
   }
 
-  /** The vault's format: 1, 2 for a shared folder with members, 3 once it may have branches. */
+  /** The vault's format: 1, 2 for a shared folder with members, 3 for branches, 4 for branches + inline small commits. */
   get format(): number {
     return this.shared.header.format;
   }
 
+  /** True when this vault format supports branches (`lines.ts`). */
+  get hasLines(): boolean {
+    return hasLinesFormat(this.format);
+  }
+
+  /** True when this repo may embed small sealed chunks inline inside `log/<seq>` (main-line non-member Format 4 vaults only). */
+  get supportsInline(): boolean {
+    return this.format === INLINE_FORMAT && !this.line && !this.members;
+  }
+
   /** This vault as read on branch `line`, or on the main line without one. Asks storage nothing. */
   onLine(line?: Line): Repo {
-    if (line && this.format !== LINES_FORMAT) throw new Error('This vault has no branches: it has not been upgraded for them');
+    if (line && !this.hasLines) throw new Error('This vault has no branches: it has not been upgraded for them');
     return new Repo(this.store, this.shared.header, this.keys, line, this.shared);
   }
 
   /** As `onLine`, for a device that may have opened the vault before another upgraded it: it reads the key file again first. */
   async toLine(line: Line): Promise<Repo> {
-    if (this.format !== LINES_FORMAT) await this.reread();
+    if (!this.hasLines) await this.reread();
     return this.onLine(line);
   }
 
@@ -258,7 +304,7 @@ export class Repo {
   /** Reads the key file again: another device may have upgraded the vault since this one opened it. Resolves to the format. */
   async reread(): Promise<number> {
     const header = await Repo.header(this.store);
-    if (header && header.id === this.id && (header.format === FORMAT || header.format === LINES_FORMAT)) this.shared.header = header;
+    if (header && header.id === this.id && isVaultFormat(header.format)) this.shared.header = header;
     return this.format;
   }
 
@@ -269,7 +315,7 @@ export class Repo {
   async upgrade(): Promise<void> {
     const header = await Repo.header(this.store);
     if (!header) throw new StorageGoneError();
-    if (header.format === LINES_FORMAT) return void (this.shared.header = header);
+    if (hasLinesFormat(header.format)) return void (this.shared.header = header);
     if (header.format !== FORMAT || header.id !== this.id) throw new Error('Only a vault can be upgraded for branches, not a shared folder with members');
     header.format = LINES_FORMAT;
     await this.store.put(HEADER_KEY, utf8.encode(JSON.stringify(header)));
@@ -309,7 +355,7 @@ export class Repo {
     const raw = await store.get(HEADER_KEY);
     if (!raw) return null;
     try {
-      const h = JSON.parse(new TextDecoder().decode(raw)) as Header;
+      const h = JSON.parse(utf8Dec.decode(raw)) as Header;
       if (h && typeof h === 'object') return h;
     } catch {
       // reported below
@@ -317,21 +363,21 @@ export class Repo {
     throw new Error('The vault key file in storage, vault.json, is damaged');
   }
 
-  static async open(store: RemoteStore, passphrase: string, create: { kdfIterations: number; chunk: ChunkParams }): Promise<Repo> {
+  static async open(store: RemoteStore, passphrase: string, create: { kdfIterations: number; chunk: ChunkParams; format?: number }): Promise<Repo> {
     let raw = await store.get(HEADER_KEY);
     if (!raw) {
       await refuseOrphans(store);
       const { header: kdf, keys } = await createKeys(passphrase, create.kdfIterations);
-      const header: Header = { format: FORMAT, id: toB64(randomBytes(12)), kdf, chunk: create.chunk };
+      const header: Header = { format: create.format ?? INLINE_FORMAT, id: toB64(randomBytes(12)), kdf, chunk: create.chunk };
       if (await store.put(HEADER_KEY, utf8.encode(JSON.stringify(header)), { ifNoneMatch: true })) {
         return new Repo(store, header, keys);
       }
       raw = await store.get(HEADER_KEY);
       if (!raw) throw new Error('Remote vault header vanished while it was being created');
     }
-    const header = JSON.parse(new TextDecoder().decode(raw)) as Header;
+    const header = JSON.parse(utf8Dec.decode(raw)) as Header;
     if (header.format === MEMBER_FORMAT) throw new Error('This storage holds a shared folder with members, which a device joins with an invite link rather than a passphrase');
-    if (header.format !== FORMAT && header.format !== LINES_FORMAT) throw new Error(`Remote vault uses format ${header.format}; this version reads up to format ${LINES_FORMAT}. Update Coffer on this device`);
+    if (!isVaultFormat(header.format)) throw new Error(`Remote vault uses format ${header.format}; this version reads up to format ${INLINE_FORMAT}. Update Coffer on this device`);
     return new Repo(store, header, await unlockKeys(header.kdf, passphrase));
   }
 
@@ -386,7 +432,7 @@ export class Repo {
 
   private async decodeJson<T>(key: string, raw: Uint8Array): Promise<T> {
     const { plain } = await open(this.keys, raw, `${this.id}:${key}`);
-    return JSON.parse(new TextDecoder().decode(await inflate(plain, this.docCap))) as T;
+    return JSON.parse(utf8Dec.decode(await inflate(plain, this.docCap))) as T;
   }
 
   private async openJson<T>(key: string): Promise<T | null> {
@@ -427,29 +473,161 @@ export class Repo {
     await this.members.book.checkCommit(c, changes, through);
   }
 
+  private rememberPrefix(key: string, raw: Uint8Array): void {
+    if (raw.length < HEAD_PREFIX_LEN) return;
+    const m = this.shared.headPrefixes;
+    m.delete(key);
+    m.set(key, raw.slice(0, HEAD_PREFIX_LEN));
+    if (m.size > MAX_HEAD_PREFIXES) {
+      const oldest = m.keys().next().value;
+      if (oldest !== undefined) m.delete(oldest);
+    }
+  }
+
+  /** Known 13-byte `[flag, nonce]` prefix for commit `seq` from this session, or undefined if cold. */
+  headPrefixFor(seq: number): Uint8Array | undefined {
+    return this.shared.headPrefixes.get(this.logKey('log', seq));
+  }
+
+  /** Fast 13-byte range check for commit `seq`: confirms existence and matching random AES-GCM nonce without downloading a large commit. */
+  async checkHeadPrefix(seq: number): Promise<'match' | 'missing' | 'mismatch'> {
+    const key = this.logKey('log', seq);
+    const expected = this.shared.headPrefixes.get(key);
+    if (!expected) return 'mismatch';
+    const got = await this.store.get(key, { start: 0, end: HEAD_PREFIX_LEN });
+    if (!got) return 'missing';
+    return got.length === HEAD_PREFIX_LEN && equalBytes(got, expected) ? 'match' : 'mismatch';
+  }
+
+  private async decodeCommitRaw(key: string, raw: Uint8Array): Promise<{ w: WireCommit; inline?: Uint8Array }> {
+    const { plain, flag } = await open(this.keys, raw, `${this.id}:${key}`);
+    if (flag === 0) return { w: JSON.parse(utf8Dec.decode(await inflate(plain, this.docCap))) as WireCommit };
+    if (flag === INLINE_FLAG) {
+      if (plain.length < 4) throw new Error(`Inline commit ${key} is truncated`);
+      const jsonLen = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0);
+      if (4 + jsonLen > plain.length) throw new Error(`Inline commit ${key} has invalid header length`);
+      const w = JSON.parse(utf8Dec.decode(await inflate(plain.subarray(4, 4 + jsonLen), this.docCap))) as WireCommit;
+      return { w, inline: plain.subarray(4 + jsonLen) };
+    }
+    throw new Error(`Unsupported commit envelope flag ${flag} in ${key}`);
+  }
+
+  private rememberInline(packId: string, buf: Uint8Array): void {
+    const s = this.shared;
+    s.inlineSizes.set(packId, buf.length);
+    const prev = s.inlineCache.get(packId);
+    if (prev) {
+      s.inlineCacheBytes -= prev.length;
+      s.inlineCache.delete(packId);
+    }
+    if (buf.length > MAX_INLINE_CACHE_BYTES) return;
+    // Detach from larger decrypted commit buffers or pooled Node Buffer slabs so LRU accounting is exact.
+    const copy = buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength ? buf : buf.slice();
+    s.inlineCache.set(packId, copy);
+    s.inlineCacheBytes += copy.length;
+    while (s.inlineCacheBytes > MAX_INLINE_CACHE_BYTES && s.inlineCache.size > 1) {
+      const oldest = s.inlineCache.keys().next().value;
+      if (oldest === undefined) break;
+      const old = s.inlineCache.get(oldest)!;
+      s.inlineCache.delete(oldest);
+      s.inlineCacheBytes -= old.length;
+    }
+  }
+
+  private forgetInline(packId: string): void {
+    const s = this.shared;
+    const prev = s.inlineCache.get(packId);
+    if (prev) {
+      s.inlineCacheBytes -= prev.length;
+      s.inlineCache.delete(packId);
+    }
+    s.inlineSizes.delete(packId);
+  }
+
+  /** Drops session head-prefix and inline chunk caches (used when resetting to storage on `acceptStorage`). */
+  clearCaches(): void {
+    this.shared.headPrefixes.clear();
+    this.shared.inlineCache.clear();
+    this.shared.inlineCacheBytes = 0;
+    this.shared.inlineSizes.clear();
+  }
+
   async readCommit(seq: number, opts: { unchecked?: boolean } = {}): Promise<Commit | null> {
     const key = this.logKey('log', seq);
     const held = this.probed.get(seq);
     this.probed.delete(seq);
     const raw = held ?? (await this.store.get(key));
-    if (!raw) return null;
+    if (!raw) {
+      this.forgetInline(`@${key}`);
+      return null;
+    }
     let c: Commit;
+    let inline: Uint8Array | undefined;
     try {
-      const [w, hash] = await Promise.all([this.decodeJson<WireCommit>(key, raw), digest(raw)]);
-      c = decCommit(seq, w, hash);
+      const [decoded, hash] = await Promise.all([this.decodeCommitRaw(key, raw), digest(raw)]);
+      c = decCommit(seq, decoded.w, hash);
+      inline = decoded.inline;
     } catch (e) {
+      this.forgetInline(`@${key}`);
       // Anyone who can write to storage can put anything at a log position: what cannot be opened, no member made.
       if (this.members) throw new UnverifiedError(seq, 'it cannot be opened');
       throw e;
     }
     if (!opts.unchecked) await this.check(c);
+    this.rememberPrefix(key, raw);
+    if (inline) this.rememberInline(`@${key}`, inline);
+    else this.forgetInline(`@${key}`);
     return c;
   }
 
   /** The digest of commit `seq` as stored, without reading what it holds; null when there is none. */
-  async storedHash(seq: number): Promise<string | null> {
-    const raw = await this.store.get(this.logKey('log', seq));
-    return raw && digest(raw);
+  async storedHash(seq: number, expected?: string): Promise<string | null> {
+    const key = this.logKey('log', seq);
+    const raw = await this.store.get(key);
+    if (!raw) {
+      this.forgetInline(`@${key}`);
+      return null;
+    }
+    const hash = await digest(raw);
+    if (expected !== undefined && hash === expected) this.rememberPrefix(key, raw);
+    return hash;
+  }
+
+  /**
+   * Digest of stored commit `seq` (null when missing). When it already matches `expected`, avoids decrypting,
+   * inflating and parsing the commit; otherwise decodes it just as `readCommit` does (including wrapping decode
+   * failures as `UnverifiedError` in member shares).
+   */
+  async commitHash(seq: number, expected?: string): Promise<string | null> {
+    const key = this.logKey('log', seq);
+    const raw = await this.store.get(key);
+    if (!raw) {
+      this.shared.headPrefixes.delete(key);
+      this.forgetInline(`@${key}`);
+      return null;
+    }
+    const hash = await digest(raw);
+    if (expected !== undefined && hash === expected) {
+      this.rememberPrefix(key, raw);
+      return hash;
+    }
+    try {
+      const decoded = await this.decodeCommitRaw(key, raw);
+      decCommit(seq, decoded.w, hash);
+      if (expected === undefined) {
+        if (decoded.inline) this.rememberInline(`@${key}`, decoded.inline);
+        else this.forgetInline(`@${key}`);
+        this.rememberPrefix(key, raw);
+      } else {
+        this.shared.headPrefixes.delete(key);
+      }
+    } catch (e) {
+      this.shared.headPrefixes.delete(key);
+      this.forgetInline(`@${key}`);
+      if (this.members) throw new UnverifiedError(seq, 'it cannot be opened');
+      throw e;
+    }
+    return hash;
   }
 
   /** True when another device has committed past `seq - 1`. Costs one tiny request. */
@@ -459,15 +637,30 @@ export class Repo {
 
   /**
    * The digest of the commit as stored, or null when another device already took this sequence number. In a member
-   * share, signs `c` in place first, for the member list in force before it.
+   * share, signs `c` in place first, for the member list in force before it. When `inline` is provided, embeds those
+   * sealed chunk bytes inside the `flag = 2` commit envelope for 1-RTT atomic push/pull.
    */
-  async writeCommit(c: Commit): Promise<string | null> {
+  async writeCommit(c: Commit, inline?: Uint8Array): Promise<string | null> {
     if (this.members) await this.members.book.signCommit(c, this.members.log().changes);
     if (this.line && c.seq <= this.line.fork) throw new Error(`Commit ${c.seq} is from before this branch started`);
     const key = this.logKey('log', c.seq);
-    const sealed = await this.sealJson(key, encCommit(c));
+    let sealed: Uint8Array;
+    if (inline && inline.length > 0) {
+      if (!this.supportsInline) throw new Error('Inline commits are only supported on main-line format 4 vaults');
+      const meta = await deflate(utf8.encode(JSON.stringify(encCommit(c))));
+      const payload = new Uint8Array(4 + meta.length + inline.length);
+      new DataView(payload.buffer).setUint32(0, meta.length);
+      payload.set(meta, 4);
+      payload.set(inline, 4 + meta.length);
+      sealed = await seal(this.keys, payload, `${this.id}:${key}`, INLINE_FLAG);
+    } else {
+      sealed = await this.sealJson(key, encCommit(c));
+    }
     const hash = await digest(sealed);
-    return (await putNew(this.store, key, sealed)) ? hash : null;
+    if (!(await putNew(this.store, key, sealed))) return null;
+    this.rememberPrefix(key, sealed);
+    if (inline && inline.length > 0) this.rememberInline(`@${key}`, inline);
+    return hash;
   }
 
   /**
@@ -477,6 +670,8 @@ export class Repo {
    */
   async retractCommit(seq: number, hash: string): Promise<void> {
     const key = this.logKey('log', seq);
+    this.shared.headPrefixes.delete(key);
+    this.forgetInline(`@${key}`);
     const raw = await this.store.get(key);
     if (!raw) return;
     if ((await digest(raw)) !== hash) throw new Error(`commit ${seq} in storage is not the one this device wrote`);
@@ -485,7 +680,10 @@ export class Repo {
 
   /** Member shares: removes a commit from the log's end that no member who may write made, for the owner. */
   async removeCommit(seq: number): Promise<void> {
-    await this.store.delete(this.logKey('log', seq));
+    const key = this.logKey('log', seq);
+    this.shared.headPrefixes.delete(key);
+    this.forgetInline(`@${key}`);
+    await this.store.delete(key);
   }
 
   /** The `count` commits ending at `seq` in one object, so history does not fetch them one by one. In a member share, signed. */
@@ -572,7 +770,7 @@ export class Repo {
   async changePassphrase(oldPassphrase: string, newPassphrase: string, iterations: number): Promise<void> {
     const raw = await this.store.get(HEADER_KEY);
     if (!raw) throw new Error('Remote vault header is missing');
-    const header = JSON.parse(new TextDecoder().decode(raw)) as Header;
+    const header = JSON.parse(utf8Dec.decode(raw)) as Header;
     header.kdf = await rewrapKeys(header.kdf, oldPassphrase, newPassphrase, iterations);
     try {
       await this.store.put(HEADER_KEY, utf8.encode(JSON.stringify(header)));
@@ -632,7 +830,7 @@ export class Repo {
     const raw = await this.store.get(FOLLOW_KEY);
     if (!raw) return 0;
     try {
-      const snap = (JSON.parse(new TextDecoder().decode(raw)) as { snap?: unknown }).snap;
+      const snap = (JSON.parse(utf8Dec.decode(raw)) as { snap?: unknown }).snap;
       return Number.isInteger(snap) && (snap as number) > 0 ? (snap as number) : 0;
     } catch {
       return 0;
@@ -717,7 +915,50 @@ export class Repo {
     await this.store.put(`pack/${id}`, data);
   }
 
-  getPackRange(id: string, start: number, end: number): Promise<Uint8Array | null> {
+  private async loadInline(id: string, fresh = false): Promise<Uint8Array | null> {
+    if (!INLINE_PACK_RE.test(id)) return null;
+    if (!fresh) {
+      const cached = this.shared.inlineCache.get(id);
+      if (cached) return cached;
+    }
+    const key = id.slice(1);
+    const raw = await this.store.get(key);
+    if (!raw) {
+      this.forgetInline(id);
+      return null;
+    }
+    let decoded: { w: WireCommit; inline?: Uint8Array };
+    try {
+      decoded = await this.decodeCommitRaw(key, raw);
+    } catch (e) {
+      this.forgetInline(id);
+      throw new InlineCorruptError(errorText(e));
+    }
+    if (!decoded.inline) {
+      this.forgetInline(id);
+      return null;
+    }
+    this.rememberInline(id, decoded.inline);
+    return decoded.inline;
+  }
+
+  /** Byte length of an `@log/<seq>` inline chunk buffer, or null when missing/not an inline commit. Throws `InlineCorruptError` if stored bytes cannot be decoded. */
+  async inlineBufSize(id: string, opts: { fresh?: boolean } = {}): Promise<number | null> {
+    if (!opts.fresh) {
+      const known = this.shared.inlineSizes.get(id);
+      if (known !== undefined) return known;
+    }
+    const buf = await this.loadInline(id, !!opts.fresh);
+    return buf ? buf.length : null;
+  }
+
+  async getPackRange(id: string, start: number, end: number, opts: { fresh?: boolean } = {}): Promise<Uint8Array | null> {
+    if (isInlinePack(id)) {
+      const buf = await this.loadInline(id, !!opts.fresh);
+      if (!buf) return null;
+      if (start < 0 || start > end || start > buf.length) return new Uint8Array(0);
+      return buf.subarray(start, Math.min(end, buf.length));
+    }
     return this.store.get(`pack/${id}`, { start, end });
   }
 
@@ -759,9 +1000,13 @@ export class Repo {
   /** Cuts content where every device cuts it and names each piece by a hash keyed with the vault key. */
   async split(data: Uint8Array): Promise<{ parts: Uint8Array[]; ids: string[] }> {
     const cuts = cutPoints(data, this.chunk);
-    const parts = cuts.map((end, i) => data.subarray(i ? cuts[i - 1] : 0, end));
+    const n = cuts.length;
+    if (n === 0) return { parts: [], ids: [] };
+    if (n === 1) return { parts: [data], ids: [await chunkId(this.keys, data)] };
+    const parts: Uint8Array[] = new Array<Uint8Array>(n);
+    for (let i = 0; i < n; i++) parts[i] = data.subarray(i ? cuts[i - 1] : 0, cuts[i]);
     // WebCrypto copies its input, so hashing every chunk of a big file at once would double its memory.
-    const ids: string[] = new Array<string>(parts.length);
+    const ids: string[] = new Array<string>(n);
     await pool(parts, 4, async (part, i) => {
       ids[i] = await chunkId(this.keys, part);
     });

@@ -2,7 +2,7 @@ import { pool } from './bytes.ts';
 import { placeKey } from './compact.ts';
 import type { SyncConfig } from './config.ts';
 import { packRanges } from './packer.ts';
-import { seqKey, type Repo } from './repo.ts';
+import { InlineCorruptError, isInlinePack, packObjectKey, seqKey, type Repo } from './repo.ts';
 import { keptVersions } from './retention.ts';
 import type { LocalState } from './state.ts';
 import { errorText, plural } from './text.ts';
@@ -22,6 +22,8 @@ export interface VerifyProblem {
   paths?: string[];
   /** Files whose current version is fine, but an earlier one that history offers was stored in this pack and can no longer be restored. */
   earlier?: string[];
+  /** True when the fault is stored file data (in a pack or an inline commit) that `repair()` can re-upload from a healthy device. */
+  data?: boolean;
 }
 
 export interface VerifyReport {
@@ -64,8 +66,13 @@ const LOG_WINDOW = 256;
  */
 export async function verifyRepo(repo: Repo, o: Context): Promise<VerifyReport> {
   const report: VerifyReport = { deep: !!o.deep, commits: 0, snapshot: 0, files: 0, packs: 0, chunks: 0, bytes: 0, problems: [] };
-  const problem = (message: string, object?: string, paths?: Iterable<string>) => {
-    report.problems.push({ message, ...(object && { object }), ...(paths && { paths: [...new Set(paths)].sort() }) });
+  const problem: Problem = (message, object, paths, opts) => {
+    report.problems.push({
+      message,
+      ...(object && { object }),
+      ...(paths && { paths: [...new Set(paths)].sort() }),
+      ...(opts?.data && { data: true }),
+    });
   };
   const [seqs, snaps, packs] = await Promise.all([repo.commitSeqsAfter(0), repo.snapshots(), repo.listPacks()]);
   const { files, movedBy } = await replayLog(repo, o, seqs, snaps.at(-1)?.seq ?? 0, report, problem);
@@ -73,15 +80,39 @@ export async function verifyRepo(repo: Repo, o: Context): Promise<VerifyReport> 
   for (const seq of [...repo.forged].sort((a, b) => a - b)) {
     problem(`Snapshot ${seq} in storage was not written by a member who may write to this shared folder`, seqKey('snap', seq));
   }
+  const logBroken = report.problems.some((p) => /^(log|snap)\//.test(p.object ?? ''));
   report.files = files.size;
-  const bad = checkPacks(files, movedBy, packs, report, problem);
+  const { size: sizes, corrupt } = await packSizeMap(repo, packs, files.values());
+  const bad = checkPacks(files, movedBy, sizes, corrupt, report, problem);
   const damaged = chunksIn(files, bad);
   if (o.deep) await checkChunks(repo, o, files, bad, report, problem, (ref) => void damaged.set(placeKey(ref), ref));
   // Which earlier versions history offers is read off the log, which says so only when it is whole.
-  if (o.history && !report.problems.some((p) => /^(log|snap)\//.test(p.object ?? ''))) {
-    await checkHistory(repo, o.history, { lastSeq: seqs.at(-1) ?? 0, remote: files }, packs, damaged, bad, report);
+  if (o.history && !logBroken) {
+    await checkHistory(repo, o.history, { lastSeq: seqs.at(-1) ?? 0, remote: files }, packs, sizes, damaged, bad, report);
   }
   return report;
+}
+
+/** Builds a live pack-id -> byte-size map covering listed `pack/` objects plus any `@log/<seq>` inline commit buffers referenced. */
+async function packSizeMap(
+  repo: Repo, listing: Listing, entries: Iterable<Entry>, base?: Map<string, number>,
+): Promise<{ size: Map<string, number>; corrupt: Set<string> }> {
+  const size = base ?? new Map(listing.map((p) => [p.id, p.size]));
+  const corrupt = new Set<string>();
+  const inlines = new Set<string>();
+  for (const e of entries) for (const c of e.chunks) if (isInlinePack(c.pack) && !size.has(c.pack)) inlines.add(c.pack);
+  if (inlines.size) {
+    await pool([...inlines], 6, async (id) => {
+      try {
+        const sz = await repo.inlineBufSize(id, { fresh: true });
+        if (sz !== null) size.set(id, sz);
+      } catch (e) {
+        if (e instanceof InlineCorruptError) corrupt.add(id);
+        else throw e;
+      }
+    });
+  }
+  return { size, corrupt };
 }
 
 /** The chunks the files keep in the packs `bad`, by place. */
@@ -106,23 +137,39 @@ type Lost = Map<string, { end: number; paths: Set<string> }>;
  * Reads the log as `keptVersions` does, and writes nothing unless `mend`.
  */
 export async function lostInHistory(
-  repo: Repo, st: Pick<LocalState, 'lastSeq' | 'remote'>, cfg: SyncConfig, now: number, listing: Listing, damaged: Map<string, ChunkRef>, skip: Set<string>, mend = true,
+  repo: Repo, st: Pick<LocalState, 'lastSeq' | 'remote'>, cfg: SyncConfig, now: number, listing: Listing, damaged: Map<string, ChunkRef>, skip: Set<string>, mend = true, sizes?: Map<string, number>,
 ): Promise<Lost> {
-  const size = new Map(listing.map((p) => [p.id, p.size]));
-  const lost = (c: ChunkRef) => (size.get(c.pack) ?? -1) < c.off + c.len;
+  const size = sizes ?? new Map(listing.map((p) => [p.id, p.size]));
   const whole = new Set<string>();
   for (const e of st.remote.values()) for (const c of e.chunks) if (!damaged.has(placeKey(c))) whole.add(c.id);
-  const out: Lost = new Map();
+  const seen: { path: string; chunk: ChunkRef }[] = [];
+  const inlines = new Set<string>();
   await keptVersions(repo, st, cfg, now, (path, e) => {
     if (skip.has(path)) return;
     for (const c of e.chunks) {
-      if (!lost(c) || whole.has(c.id)) continue;
-      let n = out.get(c.pack);
-      if (!n) out.set(c.pack, (n = { end: 0, paths: new Set() }));
-      n.end = Math.max(n.end, c.off + c.len);
-      n.paths.add(path);
+      if (whole.has(c.id)) continue;
+      seen.push({ path, chunk: c });
+      if (isInlinePack(c.pack) && !size.has(c.pack)) inlines.add(c.pack);
     }
   }, mend);
+  if (inlines.size) {
+    await pool([...inlines], cfg.concurrency, async (id) => {
+      try {
+        const sz = await repo.inlineBufSize(id, { fresh: true });
+        if (sz !== null) size.set(id, sz);
+      } catch (e) {
+        if (!(e instanceof InlineCorruptError)) throw e;
+      }
+    });
+  }
+  const out: Lost = new Map();
+  for (const { path, chunk: c } of seen) {
+    if ((size.get(c.pack) ?? -1) >= c.off + c.len) continue;
+    let n = out.get(c.pack);
+    if (!n) out.set(c.pack, (n = { end: 0, paths: new Set() }));
+    n.end = Math.max(n.end, c.off + c.len);
+    n.paths.add(path);
+  }
   return out;
 }
 
@@ -152,16 +199,15 @@ export async function missingFiles(
  * versions back too.
  */
 async function checkHistory(
-  repo: Repo, h: NonNullable<Context['history']>, st: Pick<LocalState, 'lastSeq' | 'remote'>, listing: Listing, damaged: Map<string, ChunkRef>, bad: Set<string>, report: VerifyReport,
+  repo: Repo, h: NonNullable<Context['history']>, st: Pick<LocalState, 'lastSeq' | 'remote'>, listing: Listing, size: Map<string, number>, damaged: Map<string, ChunkRef>, bad: Set<string>, report: VerifyReport,
 ): Promise<void> {
   let lost: Lost;
   try {
-    lost = await lostInHistory(repo, st, h.cfg, h.now, listing, damaged, new Set(affectedBy(st.remote, damaged)), false);
+    lost = await lostInHistory(repo, st, h.cfg, h.now, listing, damaged, new Set(affectedBy(st.remote, damaged)), false, size);
   } catch (e) {
     report.problems.push({ message: `Earlier versions could not be checked: ${errorText(e)}` });
     return;
   }
-  const size = new Map(listing.map((p) => [p.id, p.size]));
   for (const [pack, n] of lost) {
     if (bad.has(pack)) continue;
     const have = size.get(pack);
@@ -171,7 +217,7 @@ async function checkHistory(
         have === undefined
           ? `Pack ${pack} is missing: earlier versions of ${files} cannot be restored, though the current files are fine`
           : `Pack ${pack} is ${have} bytes, shorter than the ${n.end} that earlier versions of ${files} need: they cannot be restored, though the current files are fine`,
-      object: `pack/${pack}`,
+      object: packObjectKey(pack),
       earlier: [...n.paths].sort(),
     });
   }
@@ -186,14 +232,15 @@ export async function damagedChunks(
   repo: Repo, files: Map<string, Entry>, listing: { id: string; size: number }[], o: VerifyOptions & { concurrency: number; rangeGapBytes: number },
 ): Promise<Map<string, ChunkRef>> {
   const report: VerifyReport = { deep: !!o.deep, commits: 0, snapshot: 0, files: 0, packs: 0, chunks: 0, bytes: 0, problems: [] };
-  const none = () => {};
-  const bad = checkPacks(files, new Map(), listing, report, none);
+  const none: Problem = () => {};
+  const { size: sizes, corrupt } = await packSizeMap(repo, listing, files.values());
+  const bad = checkPacks(files, new Map(), sizes, corrupt, report, none);
   const damaged = chunksIn(files, bad);
   if (o.deep) await checkChunks(repo, o, files, bad, report, none, (ref) => void damaged.set(placeKey(ref), ref));
   return damaged;
 }
 
-type Problem = (message: string, object?: string, paths?: Iterable<string>) => void;
+type Problem = (message: string, object?: string, paths?: Iterable<string>, opts?: { data?: boolean }) => void;
 
 /**
  * Replays the log, checking that it is contiguous and chained, that commits marked as moves change no
@@ -322,9 +369,8 @@ function differences(a: Map<string, Entry>, b: Map<string, Entry>): string[] {
 
 /** Every pack the files use is listed and long enough. Returns the packs found wanting. */
 function checkPacks(
-  files: Map<string, Entry>, movedBy: Map<string, number>, listing: { id: string; size: number }[], report: VerifyReport, problem: Problem,
+  files: Map<string, Entry>, movedBy: Map<string, number>, size: Map<string, number>, corrupt: Set<string>, report: VerifyReport, problem: Problem,
 ): Set<string> {
-  const size = new Map(listing.map((p) => [p.id, p.size]));
   const need = new Map<string, { end: number; paths: string[] }>();
   for (const [path, e] of files) {
     for (const c of e.chunks) {
@@ -340,8 +386,10 @@ function checkPacks(
     const have = size.get(pack);
     const seqs = [...new Set(n.paths.map((p) => movedBy.get(p)).filter((s) => s !== undefined))].sort((a, b) => a - b);
     const move = seqs.length ? `, though ${seqs.length > 1 ? 'commits' : 'commit'} ${seqs.join(', ')} moved data there` : '';
-    if (have === undefined) problem(`Pack ${pack} is missing${move}`, `pack/${pack}`, n.paths);
-    else if (have < n.end) problem(`Pack ${pack} is ${have} bytes, shorter than the ${n.end} its chunks need${move}: corrupted`, `pack/${pack}`, n.paths);
+    const obj = packObjectKey(pack);
+    if (corrupt.has(pack)) problem(`Pack ${pack} cannot be read${move}: corrupted`, obj, n.paths, { data: true });
+    else if (have === undefined) problem(`Pack ${pack} is missing${move}`, obj, n.paths, { data: true });
+    else if (have < n.end) problem(`Pack ${pack} is ${have} bytes, shorter than the ${n.end} its chunks need${move}: corrupted`, obj, n.paths, { data: true });
     else continue;
     bad.add(pack);
   }
@@ -369,9 +417,19 @@ async function checkChunks(
 
   let done = 0;
   await pool(packRanges(units.map((u) => u.ref), o.rangeGapBytes, MAX_RANGE), Math.min(o.concurrency, PARALLEL), async (r) => {
-    const data = await repo.getPackRange(r.pack, r.start, r.end);
+    let data: Uint8Array | null;
+    try {
+      data = await repo.getPackRange(r.pack, r.start, r.end, { fresh: true });
+    } catch (e) {
+      if (!(e instanceof InlineCorruptError)) throw e;
+      problem(`Pack ${r.pack} cannot be read: ${errorText(e)}`, packObjectKey(r.pack), r.refs.flatMap((ref) => pathsOf.get(ref)!), { data: true });
+      for (const ref of r.refs) onDamaged?.(ref);
+      done += r.refs.length;
+      o.onProgress?.({ phase: 'chunks', done, total });
+      return;
+    }
     if (!data || data.length < r.end - r.start) {
-      problem(`Pack ${r.pack} is missing or shorter than its chunks need`, `pack/${r.pack}`, r.refs.flatMap((ref) => pathsOf.get(ref)!));
+      problem(`Pack ${r.pack} is missing or shorter than its chunks need`, packObjectKey(r.pack), r.refs.flatMap((ref) => pathsOf.get(ref)!), { data: true });
       for (const ref of r.refs) onDamaged?.(ref);
       done += r.refs.length;
       o.onProgress?.({ phase: 'chunks', done, total });
@@ -383,7 +441,7 @@ async function checkChunks(
       const at = ref.off - r.start;
       const where = `Chunk ${ref.id} in pack ${ref.pack}`;
       const fail = (what: string) => {
-        problem(`${where} ${what}`, `pack/${ref.pack}`, paths);
+        problem(`${where} ${what}`, packObjectKey(ref.pack), paths, { data: true });
         onDamaged?.(ref);
       };
       try {

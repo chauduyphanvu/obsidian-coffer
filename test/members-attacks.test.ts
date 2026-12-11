@@ -61,8 +61,8 @@ test('content sealed under a valid chunk id by someone who holds the vault key i
       const clock = { now: 1_800_000_000_000 };
       mem = new MemoryStore(() => clock.now);
       const net = new SimStore(mem);
-      writer = new Device('A', net, clock);
-      reader = new Device('B', net, clock);
+      writer = new Device('A', net, clock, { inlineCommitBytes: 0 });
+      reader = new Device('B', net, clock, { inlineCommitBytes: 0 });
       await writer.sync();
       raw = await Repo.open(net, 'test passphrase', { kdfIterations: 1000, chunk: writer.config.chunk });
     }

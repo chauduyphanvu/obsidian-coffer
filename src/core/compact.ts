@@ -1,7 +1,7 @@
 import { pool } from './bytes.ts';
 import type { SyncConfig } from './config.ts';
 import { Packer, packRanges } from './packer.ts';
-import type { Repo } from './repo.ts';
+import { InlineCorruptError, isInlinePack, type Repo } from './repo.ts';
 import { DAY } from './retention.ts';
 import type { ChunkRef, Entry } from './types.ts';
 
@@ -74,6 +74,24 @@ export function planCompaction(packs: { id: string; size: number; modified: numb
     if (keep || (!wasteful && p.size >= cfg.packTargetBytes * SMALL)) continue;
     candidates.push({ id: p.id, size: p.size, refs: [...refs.values()].sort((a, b) => a.off - b.off), live, wasteful, value: (p.size - live + REQUEST_BYTES) / live });
   }
+  // When fragmented by many small/inline commits, also compact older `@log/<seq>` inline chunks into full 4 MB packs
+  // so new devices do not fetch hundreds of tiny commits. `size: 0` reflects that immutable `log/` objects are not freed.
+  if (crowded.size) {
+    const inlines = [...byPack.keys()].filter(isInlinePack).sort();
+    // Keep the newest 8 inline commits uncompacted to avoid churning actively edited notes.
+    for (const id of inlines.slice(0, Math.max(0, inlines.length - 8))) {
+      const refs = byPack.get(id)!;
+      let live = 0;
+      let end = 0;
+      for (const r of refs.values()) {
+        live += r.len;
+        end = Math.max(end, r.off + r.len);
+      }
+      const cls = sizeClass(end, cfg);
+      if (cls < 2 && !crowded.has(cls)) continue;
+      if (live > 0) candidates.push({ id, size: 0, refs: [...refs.values()].sort((a, b) => a.off - b.off), live, wasteful: false, value: REQUEST_BYTES / live });
+    }
+  }
   candidates.sort((a, b) => b.value - a.value);
   const chosen: typeof candidates = [];
   let bytes = 0;
@@ -128,8 +146,13 @@ export async function copyChunks(repo: Repo, plan: Compaction, cfg: SyncConfig):
   const ranges = packRanges(plan.chunks, cfg.rangeGapBytes, MAX_RANGE);
   const data: (Uint8Array | null)[] = new Array<Uint8Array | null>(ranges.length);
   await pool(ranges, cfg.concurrency, async (r, i) => {
-    const got = await repo.getPackRange(r.pack, r.start, r.end);
-    data[i] = got && got.length === r.end - r.start ? got : null;
+    try {
+      const got = await repo.getPackRange(r.pack, r.start, r.end);
+      data[i] = got && got.length === r.end - r.start ? got : null;
+    } catch (e) {
+      if (!(e instanceof InlineCorruptError)) throw e;
+      data[i] = null;
+    }
   });
   const failed = new Set(ranges.filter((_, i) => !data[i]).map((r) => r.pack));
   const packer = new Packer(repo, cfg.packTargetBytes, cfg.packMaxBlobBytes, cfg.concurrency);

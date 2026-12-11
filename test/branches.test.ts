@@ -72,6 +72,8 @@ test('versions compare by their numbers', () => {
 
 test('the vault is upgraded only once no device record names an older version, and a branch needs the upgrade', async () => {
   const { a, b, mem } = setup();
+  // Start on a legacy format-1 vault to exercise the 1 -> 3 upgrade path.
+  await Repo.open(mem, 'test passphrase', { kdfIterations: 1000, chunk: a.config.chunk, format: 1 });
   a.fs.put('note.md', 'one\n');
   await ok(a);
   await ok(b);
@@ -96,10 +98,10 @@ test('a vault of a newer format than this version reads is refused and nothing i
   a.fs.put('note.md', 'one\n');
   await ok(a);
   const header = (await Repo.header(mem))!;
-  await mem.put('vault.json', new TextEncoder().encode(JSON.stringify({ ...header, format: 4 })));
+  await mem.put('vault.json', new TextEncoder().encode(JSON.stringify({ ...header, format: 5 })));
   const before = (await mem.list('')).length;
   const c = new Device('C', mem, a.clock);
-  await assert.rejects(c.sync(), /format 4/);
+  await assert.rejects(c.sync(), /format 5/);
   assert.equal((await mem.list('')).length, before);
 });
 

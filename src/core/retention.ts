@@ -1,7 +1,7 @@
 import { pool } from './bytes.ts';
 import type { SyncConfig } from './config.ts';
 import { BRANCH_PREFIX, CLOSED_KEPT, lineOf, listBranches, tipOf } from './lines.ts';
-import { MEMBER_FORMAT, type Repo } from './repo.ts';
+import { MEMBER_FORMAT, isInlinePack, type Repo } from './repo.ts';
 import type { LocalState } from './state.ts';
 import type { Commit, Entry, Version } from './types.ts';
 
@@ -438,7 +438,12 @@ export async function collectGarbage(
   now: number,
 ): Promise<{ result: CleanupResult; packs: { id: string; size: number; modified: number }[]; missing: string[]; unsure: boolean }> {
   const live = new Set<string>();
-  const keep = (_: string, e: Entry) => e.chunks.forEach((c) => live.add(c.pack));
+  const liveInline = new Set<string>();
+  const keep = (_: string, e: Entry) =>
+    e.chunks.forEach((c) => {
+      if (isInlinePack(c.pack)) liveInline.add(c.pack);
+      else live.add(c.pack);
+    });
   const passes = [{ repo, ...(await keptVersions(repo, st, cfg, now - GC_SKEW, keep)) }];
   const branches = repo.format === MEMBER_FORMAT ? [] : await listBranches(repo, cfg.concurrency);
   const others: Repo[] = repo.line ? [repo.onLine()] : [];
@@ -472,6 +477,24 @@ export async function collectGarbage(
       unsure = true;
     }
   });
+  if (liveInline.size) {
+    // Verify live `@log/<seq>` inline commits exist on the main line (never deleting from `log/`).
+    const main = repo.line ? repo.onLine() : repo;
+    try {
+      const logSeqs = new Set(await main.commitSeqsAfter(0));
+      await pool([...liveInline], cfg.concurrency, async (id) => {
+        const seq = Number(id.slice(5));
+        if (logSeqs.has(seq)) return;
+        try {
+          if (!(await main.hasCommit(seq))) missing.push(id);
+        } catch {
+          unsure = true;
+        }
+      });
+    } catch {
+      unsure = true;
+    }
+  }
   const dead = listing.filter((o) => !live.has(o.id) && o.modified < now - GC_GRACE);
   await pool(dead, cfg.concurrency, async (o) => {
     await repo.deletePack(o.id);

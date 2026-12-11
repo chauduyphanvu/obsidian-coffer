@@ -1,11 +1,37 @@
-import { concat, fromB64, randomBytes, toB64, utf8 } from './bytes.ts';
+import { concat, fillRandom, fromB64, nodeBuiltin, randomBytes, toB64, utf8, utf8Dec } from './bytes.ts';
 
+interface NodeCipherGCM {
+  setAAD(buf: Uint8Array): this;
+  update(data: Uint8Array): Uint8Array;
+  final(): Uint8Array;
+  getAuthTag(): Uint8Array;
+}
+interface NodeDecipherGCM {
+  setAAD(buf: Uint8Array): this;
+  setAuthTag(tag: Uint8Array): this;
+  update(data: Uint8Array): Uint8Array;
+  final(): Uint8Array;
+}
+interface NodeCrypto {
+  hkdfSync(digest: string, ikm: Uint8Array, salt: Uint8Array, info: string, keylen: number): ArrayBuffer;
+  createSecretKey(key: Uint8Array): unknown;
+  createCipheriv(alg: string, key: unknown, iv: Uint8Array): NodeCipherGCM;
+  createDecipheriv(alg: string, key: unknown, iv: Uint8Array): NodeDecipherGCM;
+  createHash(alg: string): { update(data: Uint8Array): { digest(): Buffer } };
+  createHmac(alg: string, key: unknown): { update(data: Uint8Array): { digest(): Buffer } };
+}
+
+const nodeCrypto = nodeBuiltin<NodeCrypto>('node:crypto');
+const EMPTY_SALT = new Uint8Array(0);
 const subtle = crypto.subtle;
 const bs = (u: Uint8Array) => u as unknown as BufferSource;
 
 export interface Keys {
   enc: CryptoKey;
   id: CryptoKey;
+  /** Native OpenSSL KeyObjects when running under Node / Electron desktop; undefined on mobile WebView. */
+  encKey?: unknown;
+  idKey?: unknown;
 }
 
 export interface KeyHeader {
@@ -37,13 +63,21 @@ async function kek(passphrase: string, salt: Uint8Array, iterations: number): Pr
 async function expand(master: Uint8Array): Promise<Keys> {
   const base = await subtle.importKey('raw', bs(master), 'HKDF', false, ['deriveKey']);
   const derive = (info: string, alg: AesKeyGenParams | HmacKeyGenParams, usages: KeyUsage[]) =>
-    subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: bs(utf8.encode(info)) }, base, alg, false, usages);
+    subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: EMPTY_SALT, info: bs(utf8.encode(info)) }, base, alg, false, usages);
   // These labels keep the plugin's first name: they are part of every stored vault's keys, so changing them would make
   // all existing vaults unreadable.
-  return {
-    enc: await derive('self-sync/enc', { name: 'AES-GCM', length: 256 }, ['encrypt', 'decrypt']),
-    id: await derive('self-sync/id', { name: 'HMAC', hash: 'SHA-256', length: 256 }, ['sign']),
-  };
+  const [enc, id] = await Promise.all([
+    derive('self-sync/enc', { name: 'AES-GCM', length: 256 }, ['encrypt', 'decrypt']),
+    derive('self-sync/id', { name: 'HMAC', hash: 'SHA-256', length: 256 }, ['sign']),
+  ]);
+  if (!nodeCrypto) return { enc, id };
+  const encRaw = new Uint8Array(nodeCrypto.hkdfSync('sha256', master, EMPTY_SALT, 'self-sync/enc', 32));
+  const idRaw = new Uint8Array(nodeCrypto.hkdfSync('sha256', master, EMPTY_SALT, 'self-sync/id', 32));
+  const encKey = nodeCrypto.createSecretKey(encRaw);
+  const idKey = nodeCrypto.createSecretKey(idRaw);
+  encRaw.fill(0);
+  idRaw.fill(0);
+  return { enc, id, encKey, idKey };
 }
 
 const gcm = (iv: Uint8Array, aad?: string): AesGcmParams => ({ name: 'AES-GCM', iv: bs(iv), ...(aad !== undefined && { additionalData: bs(utf8.encode(aad)) }) });
@@ -136,17 +170,30 @@ export async function openWithPassphrase(sealed: string, passphrase: string, leg
   const body = raw.subarray(head);
   try {
     const key = await kek(passphrase, body.subarray(0, 16), iterations);
-    return new TextDecoder().decode(await subtle.decrypt({ name: 'AES-GCM', iv: bs(body.subarray(16, 28)) }, key, bs(body.subarray(28))));
+    return utf8Dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: bs(body.subarray(16, 28)) }, key, bs(body.subarray(28))));
   } catch {
     throw new WrongPassphraseError();
   }
 }
 
+/** Small chunks run synchronously via OpenSSL (~3 µs, zero thread-pool hop); large chunks (>64 KB) use async WebCrypto across cores with lower peak buffer copies. */
+const NODE_CRYPTO_CAP = 64 << 10;
+
 /** Layout: flag (1) | nonce (12) | ciphertext+tag. The flag is authenticated together with `aad`. */
 export async function seal(keys: Keys, plain: Uint8Array, aad: string, flag = 0): Promise<Uint8Array> {
   const out = new Uint8Array(13 + plain.length + 16);
   out[0] = flag;
-  crypto.getRandomValues(out.subarray(1, 13));
+  fillRandom(out, 1, 12);
+  if (nodeCrypto && keys.encKey && plain.length <= NODE_CRYPTO_CAP) {
+    const cipher = nodeCrypto.createCipheriv('aes-256-gcm', keys.encKey, out.subarray(1, 13));
+    cipher.setAAD(utf8.encode(aad + flag));
+    const c1 = cipher.update(plain);
+    const c2 = cipher.final();
+    out.set(c1, 13);
+    if (c2.length) out.set(c2, 13 + c1.length);
+    out.set(cipher.getAuthTag(), 13 + c1.length + c2.length);
+    return out;
+  }
   const ct = await subtle.encrypt(
     { name: 'AES-GCM', iv: bs(out.subarray(1, 13)), additionalData: bs(utf8.encode(aad + flag)) },
     keys.enc,
@@ -158,6 +205,20 @@ export async function seal(keys: Keys, plain: Uint8Array, aad: string, flag = 0)
 
 export async function open(keys: Keys, sealed: Uint8Array, aad: string): Promise<{ plain: Uint8Array; flag: number }> {
   const flag = sealed[0];
+  if (nodeCrypto && keys.encKey && sealed.length <= NODE_CRYPTO_CAP + 29) {
+    if (sealed.length < 29) throw new Error(`Remote data failed authentication (${aad}): corrupted or tampered with`);
+    try {
+      const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', keys.encKey, sealed.subarray(1, 13));
+      decipher.setAAD(utf8.encode(aad + flag));
+      decipher.setAuthTag(sealed.subarray(sealed.length - 16));
+      const p1 = decipher.update(sealed.subarray(13, sealed.length - 16));
+      const p2 = decipher.final();
+      const plain = p2.length ? concat([p1, p2]) : new Uint8Array(p1.buffer, p1.byteOffset, p1.byteLength);
+      return { plain, flag };
+    } catch {
+      throw new Error(`Remote data failed authentication (${aad}): corrupted or tampered with`);
+    }
+  }
   let plain: ArrayBuffer;
   try {
     plain = await subtle.decrypt(
@@ -173,11 +234,13 @@ export async function open(keys: Keys, sealed: Uint8Array, aad: string): Promise
 
 /** Names an object by its stored bytes, so two devices can tell whether storage showed them the same one. */
 export async function digest(data: Uint8Array): Promise<string> {
+  if (nodeCrypto) return nodeCrypto.createHash('sha256').update(data).digest().subarray(0, 16).toString('base64url');
   return toB64(new Uint8Array(await subtle.digest('SHA-256', bs(data)), 0, 16));
 }
 
 /** Keyed, so the storage provider cannot test whether a known file is in the vault. */
 export async function chunkId(keys: Keys, data: Uint8Array): Promise<string> {
+  if (nodeCrypto && keys.idKey) return nodeCrypto.createHmac('sha256', keys.idKey).update(data).digest().subarray(0, 16).toString('base64url');
   const mac = await subtle.sign('HMAC', keys.id, bs(data));
   return toB64(new Uint8Array(mac, 0, 16));
 }

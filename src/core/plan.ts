@@ -46,6 +46,8 @@ export function planChanges(
     const r = st.remote.get(key);
     if (l && s) localSynced++;
     if (r) remoteSeen++;
+    // Fast path for the 99.9% case: file exists locally and remotely, agrees with base, and is untouched.
+    if (l && s && r && s.entry === r && s.lsize === l.size && s.lmtime === l.mtime && (l.size > 0 || r.size === 0)) return;
     if (excluded(key)) return;
     if (tooLargeHere.has(key) || (r && r.size > maxSize)) return;
     if (!l && !s && r && defer?.(key, r)) return;

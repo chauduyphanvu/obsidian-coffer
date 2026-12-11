@@ -237,7 +237,7 @@ test('an undo can itself be undone', async () => {
 });
 
 test('when cleanup has removed the version from before, the file is left as it is and named', async () => {
-  const { clock, a } = setup({ retentionDays: 2 });
+  const { clock, a } = setup({ retentionDays: 2, inlineCommitBytes: 0 });
   a.fs.put('plain.md', 'plain, first\n');
   a.fs.put('merged.md', 'one\ntwo\nthree\n');
   await send(a);

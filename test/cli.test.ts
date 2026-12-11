@@ -222,12 +222,17 @@ test('cli: undo takes one change back out by its number from activity, keeps wha
 });
 
 test('cli: upgrade waits for every device, then a branch is started, switched to, merged and closed', () => {
-  const a = setup({ deviceName: 'laptop' });
-  const b = setup({ deviceName: 'phone' }, a);
+  const a = setup({ deviceName: 'laptop', inlineCommitBytes: 0 });
+  const b = setup({ deviceName: 'phone', inlineCommitBytes: 0 }, a);
   try {
     put(a.vault, 'note.md', 'one\ntwo\nthree\n');
     put(a.vault, 'old.md', 'goes on the branch\n');
     a.cli('sync');
+    // Downgrade vault.json to legacy Format 1 so this test exercises the Format 1 -> 3 upgrade path.
+    const hdrPath = join(a.dir, 'remote', 'vault.json');
+    const hdr = JSON.parse(readFileSync(hdrPath, 'utf8'));
+    hdr.format = 1;
+    writeFileSync(hdrPath, JSON.stringify(hdr));
     b.cli('sync');
     assert.match(a.cli('branch'), /has not been upgraded for branches/);
     assert.match(a.run('branch', 'start', 'Tidy up').stderr, /run upgrade first/);
@@ -286,8 +291,8 @@ test('cli: upgrade waits for every device, then a branch is started, switched to
 });
 
 test('cli: when the sync that sends an undo fails, the next sync sends it with its removals still asked for, and a version storage lost is said in plain words', () => {
-  const a = setup({ deviceName: 'laptop' });
-  const b = setup({ deviceName: 'phone' }, a);
+  const a = setup({ deviceName: 'laptop', inlineCommitBytes: 0 });
+  const b = setup({ deviceName: 'phone', inlineCommitBytes: 0 }, a);
   const remote = join(a.dir, 'remote');
   try {
     put(a.vault, 'base.md', 'base\n');
@@ -411,7 +416,7 @@ test('cli: clean says what it did, including when there was nothing to do', () =
 });
 
 test('cli: clean names the files whose data is missing from storage: exit 1 and a hint to repair for a current version, exit 0 for earlier versions only', () => {
-  const t = setup({});
+  const t = setup({ inlineCommitBytes: 0 });
   try {
     const packs = () => readdirSync(join(t.dir, 'remote', 'pack'));
     put(t.vault, 'a.md', 'a\n');
@@ -499,7 +504,7 @@ test('cli: restore-at takes the number log prints for a moment, and restores exa
 });
 
 test('cli: verify exits 0 on a healthy remote, and 1 naming the files affected after a pack is removed by hand', () => {
-  const t = setup({});
+  const t = setup({ inlineCommitBytes: 0 });
   try {
     put(t.vault, 'a.md', 'a\n');
     put(t.vault, 'b.md', 'b\n');
@@ -525,12 +530,12 @@ test('cli: verify exits 0 on a healthy remote, and 1 naming the files affected a
 });
 
 test('cli: repair stores a removed pack again from the vault that has its files, and a vault without them exits 1 and writes nothing', () => {
-  const t = setup({});
+  const t = setup({ inlineCommitBytes: 0 });
   try {
     put(t.vault, 'a.md', 'a\n');
     put(t.vault, 'b.md', 'b\n');
     t.cli('sync');
-    const u = setup({}, t);
+    const u = setup({ inlineCommitBytes: 0 }, t);
     u.cli('sync');
     const clean = t.run('repair');
     assert.equal(clean.status, 0, clean.stderr);
@@ -568,8 +573,8 @@ test('cli: repair stores a removed pack again from the vault that has its files,
 });
 
 test('cli: a device that only receives refuses what would write to storage or to files it never sends, and still looks, checks and accepts storage', async () => {
-  const a = setup({ deviceName: 'laptop' });
-  const b = setup({ deviceName: 'reader', readOnly: true }, a);
+  const a = setup({ deviceName: 'laptop', inlineCommitBytes: 0 });
+  const b = setup({ deviceName: 'reader', readOnly: true, inlineCommitBytes: 0 }, a);
   try {
     put(a.vault, 'a.md', 'one\n');
     a.cli('sync');
@@ -1450,7 +1455,7 @@ test('cli watch: says at startup what it watches, and lists files not sent, over
 });
 
 test('cli: a repair that found every object present says so only as far as it looked, and a flipped byte inside a pack is for --deep', () => {
-  const t = setup({});
+  const t = setup({ inlineCommitBytes: 0 });
   try {
     put(t.vault, 'a.md', 'hi\n');
     writeFileSync(join(t.vault, 'blob.bin'), randomBytes(2000));
@@ -1481,7 +1486,7 @@ test('cli: a repair that found every object present says so only as far as it lo
 });
 
 test('cli: verify says which files have an earlier version that can no longer be restored, and that the current files are fine, as restore and repair then find', async () => {
-  const t = setup({});
+  const t = setup({ inlineCommitBytes: 0 });
   try {
     const packs = () => readdirSync(join(t.dir, 'remote', 'pack')).sort();
     const versions: string[][] = [];
@@ -2736,8 +2741,8 @@ test('cli export: refuses a folder that is not empty, is inside the vault or hol
 });
 
 test('cli export: works on a device that only receives, includes the files left in storage, and writes the files it can read when one cannot be', () => {
-  const a = setup({ deviceName: 'laptop' });
-  const b = setup({ deviceName: 'phone', deferAboveMB: 1, readOnly: true }, a);
+  const a = setup({ deviceName: 'laptop', inlineCommitBytes: 0 });
+  const b = setup({ deviceName: 'phone', deferAboveMB: 1, readOnly: true, inlineCommitBytes: 0 }, a);
   try {
     put(a.vault, 'a.md', 'a\n');
     big(a.vault, 'big.bin', 1);

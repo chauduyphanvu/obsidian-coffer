@@ -1,6 +1,16 @@
+import { utf8, utf8Dec } from '../core/bytes.ts';
 import type { ObjectInfo, RemoteStore } from '../core/types.ts';
 import { fetchHttp, rangeHeader, unescapeXml, type Http, type HttpResponse } from './http.ts';
 import { permanentError } from './retry.ts';
+
+const PROPFIND_BODY = utf8.encode(
+  '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>',
+);
+const RE_RESPONSE = /<(?:\w+:)?response[\s>][\s\S]*?<\/(?:\w+:)?response>/g;
+const RE_COLLECTION = /<(?:\w+:)?collection[\s/>]/;
+const RE_HREF = /<(?:\w+:)?href[^>]*>([^<]*)<\/(?:\w+:)?href>/;
+const RE_LEN = /<(?:\w+:)?getcontentlength[^>]*>([^<]*)<\/(?:\w+:)?getcontentlength>/;
+const RE_MOD = /<(?:\w+:)?getlastmodified[^>]*>([^<]*)<\/(?:\w+:)?getlastmodified>/;
 
 export interface WebDavConfig {
   /** Folder URL that will hold the vault data, e.g. https://cloud.example.com/remote.php/dav/files/me/obsidian */
@@ -100,21 +110,18 @@ export class WebDavStore implements RemoteStore {
 
   async list(prefix: string, startAfter = ''): Promise<ObjectInfo[]> {
     const dir = prefix.replace(/\/$/, '');
-    const body = new TextEncoder().encode(
-      '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>',
-    );
-    const res = await this.request('PROPFIND', `${this.url(dir)}/`, { depth: '1', 'content-type': 'application/xml' }, body);
+    const res = await this.request('PROPFIND', `${this.url(dir)}/`, { depth: '1', 'content-type': 'application/xml' }, PROPFIND_BODY);
     if (res.status === 404) return [];
     if (res.status !== 207) this.fail(res, `PROPFIND ${dir}`);
-    const xml = new TextDecoder().decode(res.body);
+    const xml = utf8Dec.decode(res.body);
     const out: ObjectInfo[] = [];
     // Servers differ in namespace prefix (d:, D:, none), so tags are matched by local name.
-    for (const m of xml.matchAll(/<(?:\w+:)?response[\s>][\s\S]*?<\/(?:\w+:)?response>/g)) {
-      const field = (name: string) => new RegExp(`<(?:\\w+:)?${name}[^>]*>([^<]*)</(?:\\w+:)?${name}>`).exec(m[0])?.[1] ?? '';
-      if (/<(?:\w+:)?collection[\s/>]/.test(m[0])) continue;
-      const href = decodeURIComponent(unescapeXml(field('href')));
+    for (const m of xml.matchAll(RE_RESPONSE)) {
+      const block = m[0];
+      if (RE_COLLECTION.test(block)) continue;
+      const href = decodeURIComponent(unescapeXml(RE_HREF.exec(block)?.[1] ?? ''));
       const key = `${dir}/${href.slice(href.lastIndexOf('/') + 1)}`;
-      if (key > startAfter) out.push({ key, size: Number(field('getcontentlength')), modified: Date.parse(field('getlastmodified')) || 0 });
+      if (key > startAfter) out.push({ key, size: Number(RE_LEN.exec(block)?.[1] ?? ''), modified: Date.parse(RE_MOD.exec(block)?.[1] ?? '') || 0 });
     }
     return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   }

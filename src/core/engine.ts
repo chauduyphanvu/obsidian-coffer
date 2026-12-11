@@ -1,4 +1,4 @@
-import { fromB64, pool, toB64 } from './bytes.ts';
+import { concat, fromB64, pool, toB64, utf8, utf8DecFatal } from './bytes.ts';
 import { WrongPassphraseError, digest } from './crypto.ts';
 import { worthCompressing } from './compress.ts';
 import { copyChunks, fragmented, placeKey, planCompaction } from './compact.ts';
@@ -18,7 +18,7 @@ import {
   type Branch, type Take,
 } from './lines.ts';
 import { findDamage, repairReport, storeAgain, type RepairOptions, type RepairReport } from './repair.ts';
-import { LINES_FORMAT, Repo, StorageGoneError } from './repo.ts';
+import { InlineCorruptError, Repo, StorageGoneError, seqKey } from './repo.ts';
 import { INBOX, INBOX_OPENED, MAX_SEALED, SUGGEST_MAX_FILE, SUGGEST_MAX_FILES, SUGGEST_MAX_TOTAL, inboxKey, openSuggestion, parseInboxKey, sealSuggestion, suggestKind, type SuggestedFile, type Suggestion } from './suggest.ts';
 import { collectGarbage, listVersions, type CleanupResult } from './retention.ts';
 import { LocalState, type Synced } from './state.ts';
@@ -395,38 +395,54 @@ const PULL_BATCH = 32 << 20;
 /** A download saves the state after a batch once this long has passed since it began or last saved. */
 const PULL_SAVE_EVERY = 10_000;
 const MAX_RANGE = 8 << 20;
+/** Caps raw pack bytes held simultaneously by concurrent range fetches, without ever starving a single range. */
+const FETCH_INFLIGHT_BYTES = 16 << 20;
+/** Caps plaintext file bytes held simultaneously by concurrent upload workers. */
+const PUSH_INFLIGHT_BYTES = 32 << 20;
 const MOVE_CACHE = 64 << 20;
 const OPTIMISTIC_BYTES = 256 << 10;
-/** Questions about chunks after which a push indexes the file table instead of searching it. */
-const INDEX_AFTER = 8;
+/** Caps total local bytes hashed optimistically when matched against deletes (folder moves). */
+const OPTIMISTIC_MOVE_BYTES = 8 << 20;
+const EMPTY_KEYS: string[] = [];
+
+/** Limits concurrent in-flight byte buffers; always admits the first caller so a single huge item never deadlocks. */
+class ByteGate {
+  private used = 0;
+  private wait: (() => void)[] = [];
+  private readonly limit: number;
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+  async acquire(bytes: number): Promise<void> {
+    while (this.used > 0 && this.used + bytes > this.limit) {
+      await new Promise<void>((r) => this.wait.push(r));
+    }
+    this.used += bytes;
+  }
+  release(bytes: number): void {
+    this.used -= bytes;
+    const w = this.wait;
+    this.wait = [];
+    for (let i = 0; i < w.length; i++) w[i]();
+  }
+}
 
 /**
  * The chunks a push may point new versions at (see `SyncEngine.reusable`): those it adds, then those of the file table as
- * it was when the push started (the last one listed for an id), then those this sync uploaded before. A small push asks
- * about a chunk or two, so the table is searched as it is until enough questions make an index worth building.
+ * it was when the push started, then those this sync uploaded before. Uses `LocalState.remoteChunks()` for O(1) lookups.
  */
 class Reusable {
-  private readonly entries: Entry[];
+  private readonly remote: ReadonlyMap<string, ChunkRef>;
   private readonly uploaded: ReadonlyMap<string, ChunkRef>;
   private readonly added = new Map<string, ChunkRef>();
-  private index?: Map<string, ChunkRef>;
-  private asked = 0;
 
-  constructor(remote: ReadonlyMap<string, Entry>, uploaded: ReadonlyMap<string, ChunkRef>) {
-    this.entries = [...remote.values()];
+  constructor(remote: ReadonlyMap<string, ChunkRef>, uploaded: ReadonlyMap<string, ChunkRef>) {
+    this.remote = remote;
     this.uploaded = uploaded;
   }
 
   get(id: string): ChunkRef | undefined {
-    const ref = this.added.get(id);
-    if (ref) return ref;
-    if (!this.index && ++this.asked > INDEX_AFTER) {
-      this.index = new Map();
-      for (const e of this.entries) for (const c of e.chunks) this.index.set(c.id, c);
-    }
-    let found = this.index?.get(id);
-    if (!this.index) for (const e of this.entries) for (const c of e.chunks) if (c.id === id) found = c;
-    return found ?? this.uploaded.get(id);
+    return this.added.get(id) ?? this.remote.get(id) ?? this.uploaded.get(id);
   }
 
   set(id: string, ref: ChunkRef): void {
@@ -770,11 +786,11 @@ export class SyncEngine {
       if (c.members) await this.accepted(changeOf(c));
       this.headSeen = this.now();
     };
-    const loadSnapshot = async () => {
+    const loadSnapshot = async (prefetched?: { seq: number; modified: number }[]) => {
       let found: { seq: number; files: Map<string, Entry>; head?: string; changes?: MemberChange[]; signer?: string } | undefined;
       if (this.book) found = await this.memberSnapshot(repo, st.lastSeq);
       else {
-        const snaps = await repo.snapshots();
+        const snaps = prefetched ?? (await repo.snapshots());
         const latest = snaps[snaps.length - 1];
         if (!latest || latest.seq <= st.lastSeq) return;
         // The chain goes on from the commit the snapshot was taken at, read in the same round trip.
@@ -827,8 +843,21 @@ export class SyncEngine {
       return touched;
     };
 
-    if (st.lastSeq === 0) await loadSnapshot();
-    else {
+    let specCommit1: Commit | null | Error | undefined;
+    if (st.lastSeq === 0) {
+      if (!this.book && !repo.line && !repo.objects.noList) {
+        // Pipeline snapshots() + speculative commit 1 read so a fresh vault without snapshots saves a full RTT,
+        // without listing all commits from seq 1 on mature vaults that already have snapshots.
+        const [snaps, first] = await Promise.all([
+          repo.snapshots(),
+          repo.readCommit(1, UNCHECKED).catch((e) => (e instanceof Error ? e : new Error(String(e)))),
+        ]);
+        specCommit1 = first;
+        if (snaps.length) await loadSnapshot(snaps);
+      } else {
+        await loadSnapshot();
+      }
+    } else {
       // The common cases cost one or two cheap GETs: nothing new, or exactly one new commit.
       // Two probes at once: "nothing new" and "exactly one new commit" both finish in a single round trip.
       // "Nothing new" cannot tell a quiet log from one cut back under this device, so at start and then
@@ -842,7 +871,7 @@ export class SyncEngine {
       const [first, second, head, header, open] = await Promise.all([
         repo.readCommit(st.lastSeq + 1, UNCHECKED),
         repo.readCommit(st.lastSeq + 2, UNCHECKED),
-        checkHead ? repo.readCommit(st.lastSeq, UNCHECKED) : undefined,
+        checkHead ? repo.commitHash(st.lastSeq, st.head) : undefined,
         checkHeader ? repo.hasHeader() : undefined,
         checkHead && st.line ? this.lineOpen(repo, st.line.id) : undefined,
       ]);
@@ -861,7 +890,11 @@ export class SyncEngine {
       if (!second) return settle(true) ? touched : again();
       await add(second);
     }
+    if (st.lastSeq === 0 && specCommit1 && !(specCommit1 instanceof Error)) {
+      await add(specCommit1);
+    }
     let seqs = await repo.commitSeqsAfter(st.lastSeq);
+    if (st.lastSeq === 0 && specCommit1 instanceof Error && seqs.includes(1)) throw specCommit1;
     if (seqs.length > this.cfg.snapshotEvery) {
       await loadSnapshot();
       seqs = seqs.filter((s) => s > st.lastSeq);
@@ -970,17 +1003,17 @@ export class SyncEngine {
     return st.head === undefined || this.now() - this.headSeen >= HEAD_CHECK_EVERY;
   }
 
-  /** `head` is storage's commit `st.lastSeq`, and `later` one it holds after it, if any. */
-  private checkHead(st: LocalState, head: Commit | null, later: Commit | null): void {
-    if (!head) {
+  /** `head` is the digest of storage's commit `st.lastSeq` (null when missing), and `later` one it holds after it, if any. */
+  private checkHead(st: LocalState, head: string | null, later: Commit | null): void {
+    if (head === null) {
       const message = `Remote commit ${st.lastSeq}, the newest this device has seen, is missing: the log was rolled back or tampered with`;
       // With a later commit stored, the log has a hole rather than an end before it.
       throw later ? new Error(message) : new HistoryError(message);
     }
-    if (st.head !== undefined && head.hash !== st.head) {
+    if (st.head !== undefined && head !== st.head) {
       throw new HistoryError(`Remote commit ${st.lastSeq} is not the one this device saw: the log was tampered with or forked`);
     }
-    st.head = head.hash;
+    st.head = head;
     this.headSeen = this.now();
   }
 
@@ -1124,6 +1157,7 @@ export class SyncEngine {
    * commit, which moves `lastSeq` and `head`, or by being replaced. Saves walking the whole table on every sync.
    */
   private largeRemote(st: LocalState, maxSize: number): string[] {
+    if (st.maxRemoteSize() <= maxSize) return EMPTY_KEYS;
     const c = this.large;
     if (c && c.remote === st.remote && c.seq === st.lastSeq && c.head === st.head && c.maxSize === maxSize) return c.keys;
     const keys: string[] = [];
@@ -1229,13 +1263,32 @@ export class SyncEngine {
     if (run.hint && this.o.keep) for (const key of this.wantedKeys(st)) if (!run.hint.has(key)) run.hint.set(key, run.known.paths.get(key) ?? key);
     let v = await this.look(run, st);
     let p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer);
-    // A small local edit is committed without first asking whether the remote moved: the commit
-    // itself fails if it did, and the next pass sorts it out. Saves a round trip on the common case.
-    // The commit also checks that storage still holds the commit before it (`put`), so it need not wait for the hourly check.
+    // A small local edit (or folder move whose sizes match deleted entries) is committed without first asking
+    // whether the remote moved: the commit itself fails if it did, and the next pass sorts it out.
+    let optimisticBytes = 0;
+    let totalPushBytes = 0;
+    if (p.pushes.length) {
+      if (p.pushDeletes.length) {
+        const delSizes = new Map<number, number>();
+        for (const k of p.pushDeletes) {
+          const sz = st.remote.get(k)?.size;
+          if (sz !== undefined) delSizes.set(sz, (delSizes.get(sz) ?? 0) + 1);
+        }
+        for (const f of p.pushes) {
+          totalPushBytes += f.size;
+          const cnt = delSizes.get(f.size) ?? 0;
+          if (cnt > 0) delSizes.set(f.size, cnt - 1);
+          else optimisticBytes += f.size;
+        }
+      } else {
+        for (const f of p.pushes) totalPushBytes += f.size;
+        optimisticBytes = totalPushBytes;
+      }
+    }
     const optimistic =
       first && !this.gone && st.lastSeq > 0 && st.head !== undefined && this.adopted?.st !== st && !(st.line && this.headDue(st)) &&
       p.pushes.length + p.pushDeletes.length > 0 && !p.pulls.length && !p.pullDeletes.length && !p.conflicts.length &&
-      p.pushes.reduce((n, f) => n + f.size, 0) <= OPTIMISTIC_BYTES && !this.readOnly();
+      optimisticBytes <= OPTIMISTIC_BYTES && totalPushBytes <= OPTIMISTIC_MOVE_BYTES && !this.readOnly();
     if (!optimistic && (await this.fetchRemote()).size) {
       if (v.keys) v = await this.look(run, st, v);
       p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer);
@@ -1539,9 +1592,11 @@ export class SyncEngine {
     let saved = this.now();
     for (let i = 0; i < pulls.length; ) {
       const batch: string[] = [];
-      for (let bytes = 0; i < pulls.length && (bytes < PULL_BATCH || !batch.length); i++) {
+      for (let bytes = 0; i < pulls.length; i++) {
+        const sz = st.remote.get(pulls[i])!.size;
+        if (batch.length && (bytes >= PULL_BATCH || (sz > PULL_BATCH >> 1 && bytes + sz > PULL_BATCH))) break;
         batch.push(pulls[i]);
-        bytes += st.remote.get(pulls[i])!.size;
+        bytes += sz;
       }
       // Each file is assembled in a buffer of its final size as chunks arrive, so a large file
       // costs its own size in memory, not several copies of it.
@@ -1599,9 +1654,11 @@ export class SyncEngine {
       // What `place` did not fill is missing from those buffers.
       const incomplete = new Map<Uint8Array, unknown>();
       for (const [id, list] of slots) for (const { buf } of list) incomplete.set(buf, failed.get(id));
-      await pool(batch, this.cfg.concurrency, async (key) => {
+      const writeConcurrency = this.cfg.concurrency >= 6 ? Math.max(this.cfg.concurrency, 12) : this.cfg.concurrency;
+      await pool(batch, writeConcurrency, async (key) => {
         try {
           const data = files.get(key)!;
+          files.delete(key);
           if (incomplete.has(data)) throw incomplete.get(data);
           await this.writeRemote(pass, key, st.remote.get(key)!, data);
         } catch (err) {
@@ -1701,12 +1758,12 @@ export class SyncEngine {
       return base ? this.tryMerge(key, base, mine, remote, own ? undefined : mergeStrict) : null;
     }
     try {
-      const text = (data: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(data);
+      const text = (data: Uint8Array) => utf8DecFatal.decode(data);
       const theirs = text(await this.readVersion(remote));
       // A common version past the retention window only loses the three-way view, not the merge.
       const ancestor = base ? await this.readVersion(base).then(text, () => undefined) : undefined;
       const merged = mergeJson(ancestor, text(mine), theirs);
-      return merged === null ? null : new TextEncoder().encode(merged);
+      return merged === null ? null : utf8.encode(merged);
     } catch {
       return null;
     }
@@ -1718,9 +1775,9 @@ export class SyncEngine {
    */
   private async tryAdded(mine: Uint8Array, remote: Entry): Promise<Uint8Array | null> {
     try {
-      const text = (data: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(data);
+      const text = (data: Uint8Array) => utf8DecFatal.decode(data);
       const merged = mergeAdded(text(mine), text(await this.readVersion(remote)));
-      return merged === null ? null : new TextEncoder().encode(merged);
+      return merged === null ? null : utf8.encode(merged);
     } catch {
       return null;
     }
@@ -1729,10 +1786,10 @@ export class SyncEngine {
   /** `merge` replaces the merge `key`'s kind of file takes. */
   private async tryMerge(key: string, base: Entry, mine: Uint8Array, remote: Entry, merge?: typeof merge3): Promise<Uint8Array | null> {
     try {
-      const text = (data: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(data);
+      const text = (data: Uint8Array) => utf8DecFatal.decode(data);
       const [theirBase, theirs] = await Promise.all([this.readVersion(base), this.readVersion(remote)]);
       const merged = (merge ?? mergeFor(key))(text(theirBase), text(mine), text(theirs));
-      return merged === null ? null : new TextEncoder().encode(merged);
+      return merged === null ? null : utf8.encode(merged);
     } catch {
       // Not text, or the base version is no longer stored: fall back to keeping both.
       return null;
@@ -1748,27 +1805,41 @@ export class SyncEngine {
     const { repo } = await this.open();
     const once = new Map<string, ChunkRef>();
     for (const ref of refs) if (!once.has(ref.id)) once.set(ref.id, ref);
+    const gate = new ByteGate(FETCH_INFLIGHT_BYTES);
     await pool(packRanges([...once.values()], this.cfg.rangeGapBytes, MAX_RANGE), this.cfg.concurrency, async (range) => {
-      const data = await repo.getPackRange(range.pack, range.start, range.end);
-      if (!data) {
-        const e = new Error(`Remote pack ${range.pack} is missing`);
-        if (!failed) throw e;
-        for (const ref of range.refs) failed(ref, e);
-        return;
-      }
-      // Decrypting and inflating run off the main thread, so one range's chunks need not queue behind each other.
-      await pool(range.refs, OPEN_PARALLEL, async (ref) => {
-        const at = ref.off - range.start;
+      const span = range.end - range.start;
+      await gate.acquire(span);
+      try {
+        let data: Uint8Array | null;
         try {
-          const plain = await repo.openChunk(ref.id, data.subarray(at, at + ref.len));
-          // Whoever holds the vault key can seal other content under a chunk's id: only its content proves it.
-          if ((await repo.chunkId(plain)) !== ref.id) throw new Error(`Remote chunk ${ref.id} in pack ${range.pack} does not match its id: corrupted or tampered with`);
-          sink(ref, plain);
+          data = await repo.getPackRange(range.pack, range.start, range.end);
         } catch (e) {
-          if (!failed) throw e;
-          failed(ref, e);
+          if (!(e instanceof InlineCorruptError) || !failed) throw e;
+          for (const ref of range.refs) failed(ref, e);
+          return;
         }
-      });
+        if (!data) {
+          const e = new Error(`Remote pack ${range.pack} is missing`);
+          if (!failed) throw e;
+          for (const ref of range.refs) failed(ref, e);
+          return;
+        }
+        // Decrypting and inflating run off the main thread, so one range's chunks need not queue behind each other.
+        await pool(range.refs, OPEN_PARALLEL, async (ref) => {
+          const at = ref.off - range.start;
+          try {
+            const plain = await repo.openChunk(ref.id, data.subarray(at, at + ref.len));
+            // Whoever holds the vault key can seal other content under a chunk's id: only its content proves it.
+            if ((await repo.chunkId(plain)) !== ref.id) throw new Error(`Remote chunk ${ref.id} in pack ${range.pack} does not match its id: corrupted or tampered with`);
+            sink(ref, plain);
+          } catch (e) {
+            if (!failed) throw e;
+            failed(ref, e);
+          }
+        });
+      } finally {
+        gate.release(span);
+      }
     });
   }
 
@@ -1781,13 +1852,14 @@ export class SyncEngine {
    */
   private reusable(st: LocalState): Reusable {
     // This sync's uploads are read as they grow: each is also added to the push's own (`Reusable.set`), which comes first.
-    return new Reusable(st.remote, this.uploaded);
+    return new Reusable(st.remoteChunks(), this.uploaded);
   }
 
   /** Points a prepared entry at chunks it may still refer to. False when one of them must be uploaded again. */
-  private rebase(e: Entry): boolean {
+  private rebase(e: Entry, pendingInline?: Map<string, { ref: ChunkRef; sealed: Uint8Array }>): boolean {
     for (let i = 0; i < e.chunks.length; i++) {
-      const ref = this.dedup.get(e.chunks[i].id);
+      const id = e.chunks[i].id;
+      const ref = this.dedup.get(id) ?? pendingInline?.get(id)?.ref;
       if (!ref) return false;
       e.chunks[i] = ref;
     }
@@ -1806,60 +1878,96 @@ export class SyncEngine {
     const packer = new Packer(repo, this.cfg.packTargetBytes, this.cfg.packMaxBlobBytes, this.cfg.concurrency);
     let again = false;
 
-    const prepare = async (f: Local): Promise<Prepared | undefined> => {
-      const data = await this.o.fs.read(f.path);
-      if (!unchanged(await this.o.fs.stat(f.path), f) || data.length !== f.size) {
-        this.skip(run, res, f.key); // being written right now; the next sync picks it up
-        return;
-      }
-      const { parts, ids } = await repo.split(data);
-      const base = st.synced.get(f.key)?.entry;
-      if (base && st.remote.get(f.key) && hasChunks(base, ids)) {
-        st.synced.set(f.key, { entry: base, lsize: f.size, lmtime: f.mtime }); // touched, not changed
-        this.unsaved = true;
-        return;
-      }
-      const compress = this.cfg.compression && worthCompressing(f.key, f.size);
-      const chunks: ChunkRef[] = [];
-      for (let i = 0; i < parts.length; i++) {
-        let ref = this.dedup.get(ids[i]);
-        if (!ref) {
-          const sealed = await repo.sealChunk(ids[i], parts[i], compress);
-          ref = this.dedup.addedLately(ids[i]);
-          if (!ref) {
-            ref = packer.add(ids[i], sealed, parts[i].length);
-            this.dedup.set(ids[i], ref);
-            this.uploaded.set(ids[i], ref);
-            await packer.backpressure();
-          }
-        }
-        chunks.push(ref);
-      }
-      return { file: f, entry: { size: f.size, mtime: f.mtime, chunks } };
-    };
-
+    const inlineCap = repo.supportsInline ? this.cfg.inlineCommitBytes : 0;
     const confirmed = deletes.filter((k) => run.allow.has(k));
     if (confirmed.length && (await this.commit([], confirmed, res, true))) again = true;
     let done = 0;
     let pendingDeletes = deletes.filter((k) => !run.allow.has(k));
+    const readGate = new ByteGate(PUSH_INFLIGHT_BYTES);
     for (let i = 0; i < files.length || pendingDeletes.length; ) {
       const batch: Local[] = [];
-      for (let bytes = 0; i < files.length && (bytes < this.cfg.commitBatchBytes || !batch.length); i++) {
+      for (let bytes = 0; i < files.length; i++) {
+        const sz = files[i].size;
+        if (batch.length && bytes + sz > this.cfg.commitBatchBytes) break;
         batch.push(files[i]);
-        bytes += files[i].size;
+        bytes += sz;
       }
+      // Small batches on Format 4 main-line vaults buffer newly sealed chunks locally and embed them directly
+      // inside the atomic `log/<seq>` PUT (1 RTT push & pull). If a batch exceeds `inlineCap` (or a chunk is
+      // `>= packMaxBlobBytes`), buffered chunks spill synchronously into `Packer` before any upload begins.
+      let inlineActive = inlineCap > 0;
+      const pendingInline = new Map<string, { ref: ChunkRef; sealed: Uint8Array }>();
+      let pendingInlineBytes = 0;
+      const spillInline = () => {
+        if (!inlineActive) return;
+        inlineActive = false;
+        for (const [id, item] of pendingInline) {
+          const real = packer.add(id, item.sealed, item.ref.size);
+          Object.assign(item.ref, real);
+          this.uploaded.set(id, item.ref);
+        }
+        pendingInline.clear();
+        pendingInlineBytes = 0;
+      };
+
+      const prepare = async (f: Local): Promise<Prepared | undefined> => {
+        const data = await this.o.fs.read(f.path);
+        if (!unchanged(await this.o.fs.stat(f.path), f) || data.length !== f.size) {
+          this.skip(run, res, f.key); // being written right now; the next sync picks it up
+          return;
+        }
+        const { parts, ids } = await repo.split(data);
+        const base = st.synced.get(f.key)?.entry;
+        if (base && st.remote.get(f.key) && hasChunks(base, ids)) {
+          st.synced.set(f.key, { entry: base, lsize: f.size, lmtime: f.mtime }); // touched, not changed
+          this.unsaved = true;
+          return;
+        }
+        const compress = this.cfg.compression && worthCompressing(f.key, f.size);
+        const chunks: ChunkRef[] = [];
+        for (let k = 0; k < parts.length; k++) {
+          let ref = this.dedup.get(ids[k]);
+          if (!ref) {
+            const sealed = await repo.sealChunk(ids[k], parts[k], compress);
+            ref = this.dedup.addedLately(ids[k]);
+            if (!ref) {
+              if (inlineActive && sealed.length < this.cfg.packMaxBlobBytes && pendingInlineBytes + sealed.length <= inlineCap) {
+                ref = { id: ids[k], pack: '@pending', off: 0, len: sealed.length, size: parts[k].length };
+                pendingInline.set(ids[k], { ref, sealed });
+                pendingInlineBytes += sealed.length;
+                this.dedup.set(ids[k], ref);
+              } else {
+                spillInline();
+                ref = packer.add(ids[k], sealed, parts[k].length);
+                this.dedup.set(ids[k], ref);
+                this.uploaded.set(ids[k], ref);
+                await packer.backpressure();
+              }
+            }
+          }
+          chunks.push(ref);
+        }
+        return { file: f, entry: { size: f.size, mtime: f.mtime, chunks } };
+      };
+
       // In the batch's order, whichever finishes first, so the same changes always make the same commit.
       const prepared: (Prepared | undefined)[] = new Array<Prepared | undefined>(batch.length);
       await pool(batch, this.cfg.concurrency, async (f, n) => {
+        await readGate.acquire(f.size);
         try {
           prepared[n] = await prepare(f);
           this.o.onProgress?.({ phase: 'upload', done: ++done, total: files.length });
         } catch (e) {
           recordError(res, f.key, e);
+        } finally {
+          readGate.release(f.size);
         }
       });
-      await packer.flush();
-      if (await this.commit(prepared.filter((p) => p !== undefined), pendingDeletes, res)) again = true;
+      if (!pendingInline.size) await packer.flush();
+      const ready = prepared.filter((p) => p !== undefined);
+      if (await this.commit(ready, pendingDeletes, res, false, pendingInline.size ? pendingInline : undefined)) again = true;
+      // Drop any uncommitted `@pending` intra-batch refs before the next batch runs.
+      if (pendingInline.size) this.dedup = this.reusable(st);
       pendingDeletes = [];
     }
     return again;
@@ -1872,21 +1980,44 @@ export class SyncEngine {
    * that finds the commit missing or different counts. Resolves to the commit's digest, or null when another
    * device took its number.
    */
-  private async put(c: Commit): Promise<string | null> {
+  private async put(c: Commit, inline?: Uint8Array): Promise<string | null> {
     const { repo, st } = await this.open();
-    const [hash, before] = await Promise.all([
-      repo.writeCommit(c),
-      c.seq > 1 ? repo.readCommit(c.seq - 1, UNCHECKED).catch(() => undefined) : undefined,
-    ]);
-    if (!hash || before === undefined) return hash;
+    const fastPrefix = c.seq > 1 && !this.book && !this.headDue(st) && !!repo.headPrefixFor(c.seq - 1);
+    let hash: string | null;
+    let before: string | null | undefined;
+    let beforeErr: unknown;
+    if (fastPrefix) {
+      const [h, status] = await Promise.all([
+        repo.writeCommit(c, inline),
+        repo.checkHeadPrefix(c.seq - 1).catch(() => undefined),
+      ]);
+      hash = h;
+      if (!hash || status === undefined || status === 'match') return hash;
+      // Prefix already proved storage answered: read stored digest so corrupted/truncated/replaced bytes trip checkHead() and retract.
+      before = status === 'missing' ? null : await repo.storedHash(c.seq - 1).catch(() => undefined);
+    } else {
+      [hash, before] = await Promise.all([
+        repo.writeCommit(c, inline),
+        c.seq > 1
+          ? this.book
+            ? repo.commitHash(c.seq - 1, st.head).catch((e) => {
+                if (e instanceof UnverifiedError) beforeErr = e;
+                return undefined;
+              })
+            : repo.storedHash(c.seq - 1, st.head).catch(() => undefined)
+          : undefined,
+      ]);
+    }
+    if (!hash || (before === undefined && beforeErr === undefined)) return hash;
     try {
+      if (beforeErr !== undefined) throw beforeErr;
       // The newest commit gone along with the key file is storage deleted, not rolled back.
       if (!before && !(await repo.hasHeader())) {
         this.gone = true;
         throw new StorageGoneError();
       }
       if (!before && st.line && !(await this.lineOpen(repo, st.line.id))) throw new BranchClosedError();
-      this.checkHead(st, before, null);
+      this.checkHead(st, before!, null);
     } catch (e) {
       await repo.retractCommit(c.seq, hash).catch((x) => this.log(`Could not take back commit ${c.seq}: ${errorText(x)}`));
       throw e;
@@ -1895,7 +2026,13 @@ export class SyncEngine {
   }
 
   /** Returns true when another device committed first and some of these changes must be re-planned. */
-  private async commit(prepared: Prepared[], deletes: string[], res: SyncResult, confirmed = false): Promise<boolean> {
+  private async commit(
+    prepared: Prepared[],
+    deletes: string[],
+    res: SyncResult,
+    confirmed = false,
+    pendingInline?: Map<string, { ref: ChunkRef; sealed: Uint8Array }>,
+  ): Promise<boolean> {
     const { st } = await this.open();
     let contended = false;
     while (prepared.length || deletes.length) {
@@ -1904,13 +2041,37 @@ export class SyncEngine {
         // No longer allowed to write, as learned from the commit that won: the next pass keeps these changes here.
         return true;
       }
+      const seq = st.lastSeq + 1;
+      let inlineBuf: Uint8Array | undefined;
+      let inlineUsed: ChunkRef[] | undefined;
+      if (pendingInline?.size) {
+        const packId = `@${seqKey('log', seq)}`;
+        const parts: Uint8Array[] = [];
+        const bound = new Set<string>();
+        inlineUsed = [];
+        let off = 0;
+        for (const p of prepared) {
+          for (const ch of p.entry.chunks) {
+            const item = pendingInline.get(ch.id);
+            if (!item || ch !== item.ref || bound.has(ch.id)) continue;
+            bound.add(ch.id);
+            item.ref.pack = packId;
+            item.ref.off = off;
+            parts.push(item.sealed);
+            off += item.sealed.length;
+            inlineUsed.push(item.ref);
+          }
+        }
+        if (parts.length) inlineBuf = concat(parts);
+      }
       const changes: Change[] = [
         ...prepared.map((p) => ({ path: p.file.key, entry: p.entry })),
         ...deletes.map((path) => ({ path, entry: null })),
       ];
-      const c: Commit = { seq: st.lastSeq + 1, device: this.cfg.deviceName, time: this.now(), changes, prev: st.head, ...(confirmed && { confirmed }) };
-      const hash = await this.put(c);
+      const c: Commit = { seq, device: this.cfg.deviceName, time: this.now(), changes, prev: st.head, ...(confirmed && { confirmed }) };
+      const hash = await this.put(c, inlineBuf);
       if (hash) {
+        if (inlineUsed) for (const ref of inlineUsed) this.uploaded.set(ref.id, ref);
         st.apply({ ...c, hash });
         for (const p of prepared) st.synced.set(p.file.key, { entry: p.entry, lsize: p.file.size, lmtime: p.file.mtime });
         for (const path of deletes) st.synced.delete(path);
@@ -1926,7 +2087,7 @@ export class SyncEngine {
       contended = true;
       const touched = await this.fetchRemote();
       this.dedup = this.reusable(st);
-      const kept = prepared.filter((p) => !touched.has(p.file.key) && this.rebase(p.entry));
+      const kept = prepared.filter((p) => !touched.has(p.file.key) && this.rebase(p.entry, pendingInline));
       // A move is a deletion and a new file with the same content. When the new file goes back through planning, so
       // does the old name: committed alone, the deletion would leave the content only here, and moving the file back
       // before the next sync would then make it look unchanged at a name storage deleted, and remove it.
@@ -2185,16 +2346,9 @@ export class SyncEngine {
     return out;
   }
 
-  private placedFor?: { seq: number; remote: Map<string, Entry>; refs: Map<string, ChunkRef> };
-
   /** Where the current files keep each chunk, by id. */
-  private placed(st: LocalState): Map<string, ChunkRef> {
-    const p = this.placedFor;
-    if (p && p.seq === st.lastSeq && p.remote === st.remote) return p.refs;
-    const refs = new Map<string, ChunkRef>();
-    for (const e of st.remote.values()) for (const c of e.chunks) refs.set(c.id, c);
-    this.placedFor = { seq: st.lastSeq, remote: st.remote, refs };
-    return refs;
+  private placed(st: LocalState): ReadonlyMap<string, ChunkRef> {
+    return st.remoteChunks();
   }
 
   /** True when sync leaves the file at `path` alone, as its scan of this device's files does: excluded, or not one it accepts (`only`). */
@@ -2300,6 +2454,7 @@ export class SyncEngine {
   acceptStorage(): Promise<void> {
     return this.exclusive(async () => {
       const { repo } = await this.open();
+      repo.clearCaches();
       const st = new LocalState();
       st.vaultId = repo.id;
       if (repo.line) st.line = repo.line;
@@ -2332,7 +2487,7 @@ export class SyncEngine {
   /** The vault's branches and the one this device is on. One list and a read per branch; none before the upgrade but one of the key file. */
   async branches(): Promise<BranchList> {
     const { repo, st } = await this.vaultOnly();
-    const upgraded = repo.format === LINES_FORMAT || (await repo.reread()) === LINES_FORMAT;
+    const upgraded = repo.hasLines || (await repo.reread(), repo.hasLines);
     return { upgraded, ...(st.line && { current: st.line.id }), branches: upgraded ? await listBranches(repo, this.cfg.concurrency) : [] };
   }
 
@@ -2357,7 +2512,8 @@ export class SyncEngine {
     return this.exclusive(async () => {
       const { repo } = await this.vaultOnly();
       if (this.readOnly()) throw new Error('A device that only receives cannot upgrade the vault');
-      if ((await repo.reread()) === LINES_FORMAT) return;
+      await repo.reread();
+      if (repo.hasLines) return;
       const old = await this.outdated();
       if (old.length) throw new UpgradeBlockedError(old);
       await repo.upgrade();
@@ -2372,7 +2528,8 @@ export class SyncEngine {
     return this.exclusive(async () => {
       const { repo } = await this.vaultOnly();
       if (this.readOnly()) throw new Error('A device that only receives cannot start a branch');
-      if ((await repo.reread()) !== LINES_FORMAT) throw new Error('This vault has not been upgraded for branches yet');
+      await repo.reread();
+      if (!repo.hasLines) throw new Error('This vault has not been upgraded for branches yet');
       const { st, now } = await this.refresh();
       if (st.line) throw new Error('A branch starts from the main line: switch to it first');
       const problem = branchNameProblem(name, await listBranches(repo, this.cfg.concurrency));

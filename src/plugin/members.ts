@@ -5,7 +5,7 @@ import { publishJoin, joinShare } from '../core/membership.ts';
 import type { FollowInvite, MemberInvite, MemberKeys, Role } from '../core/members.ts';
 import { keyPolicy, providerFromEndpoint, type Policy, type PolicyKind } from '../core/policy.ts';
 import { DAY } from '../core/retention.ts';
-import { Repo } from '../core/repo.ts';
+import { MEMBER_FORMAT, Repo } from '../core/repo.ts';
 import { errorText } from '../core/text.ts';
 import { ReadOnlyError, type RemoteStore } from '../core/types.ts';
 import { checkStore } from '../stores/doctor.ts';
@@ -160,7 +160,7 @@ export function rekeySuggestersNote(suggesters: readonly string[]): string {
 /** What a storage location holds, for starting to share a folder there: nothing yet, a vault or folder shared with a passphrase, or a shared folder with members. */
 export function storedKind(header: { format: number } | null): 'empty' | 'passphrase' | 'members' {
   if (!header) return 'empty';
-  return header.format >= 2 ? 'members' : 'passphrase';
+  return header.format === MEMBER_FORMAT ? 'members' : 'passphrase';
 }
 
 /**

@@ -224,7 +224,8 @@ test('remote changes read outside a sync are still synced by a hint naming nothi
   assert.equal(await a.engine.remoteChanged(), false);
 
   // A sync that read the new commit and then failed has not synced it either.
-  b.fs.put('c.md', 'from B too\n');
+  let seed = 1;
+  b.fs.put('c.bin', Uint8Array.from({ length: 40_000 }, () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 24)));
   await b.sync();
   const get = a.store.get.bind(a.store);
   a.store.get = async (key, range) => {

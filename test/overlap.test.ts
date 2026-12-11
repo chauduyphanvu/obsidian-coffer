@@ -24,7 +24,7 @@ class Gate implements RemoteStore {
   }
   async put(key: string, data: Uint8Array, opts?: { ifNoneMatch?: boolean }) {
     const h = this.held;
-    if (h && key.startsWith('pack/')) {
+    if (h && (key.startsWith('pack/') || key.startsWith('log/'))) {
       this.held = undefined;
       h.reached();
       await h.release;

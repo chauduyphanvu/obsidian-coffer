@@ -3,14 +3,14 @@ import { copyFile, mkdir, readFile } from 'node:fs/promises';
 
 await mkdir('dist', { recursive: true });
 await build({
-  entryPoints: ['src/plugin/main.ts'],
+  entryPoints: ['src/plugin/boot.ts'],
   outfile: 'dist/main.js',
   bundle: true,
   format: 'cjs',
   target: 'es2022',
   platform: 'browser',
   external: ['obsidian'],
-  minify: process.argv.includes('--minify'),
+  minify: !process.argv.includes('--no-minify'),
   logLevel: 'info',
 });
 // The CLI as one file for the release. Unminified so it can be read, and ESM because the package's "type": "module"

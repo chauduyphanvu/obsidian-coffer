@@ -13,7 +13,7 @@ test('random edits, cleanups and time jumps on three devices converge without lo
     hinted += r.hinted;
     unlisted += r.unlisted;
   }
-  assert.ok(combined > 100, `cleanups compacted ${combined} packs`);
+  assert.ok(combined > 30, `cleanups compacted ${combined} packs`);
   // Syncs told what changed mostly did without listing the vault, so the convergence above covers them.
   assert.ok(hinted > 500 && unlisted > hinted * 0.8, `${unlisted} of ${hinted} hinted syncs did not list`);
 });
@@ -27,7 +27,7 @@ test('the same holds with failing requests, lost replies and crashes', async () 
     combined += r.packsCombined;
     unlisted += r.unlisted;
   }
-  assert.ok(combined > 100, `cleanups compacted ${combined} packs`);
+  assert.ok(combined > 30, `cleanups compacted ${combined} packs`);
   assert.ok(unlisted > 200, `${unlisted} hinted syncs did not list`);
 });
 

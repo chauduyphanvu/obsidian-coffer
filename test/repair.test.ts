@@ -40,7 +40,7 @@ function setup(names = ['A', 'B'], config = {}) {
   const mem = new MemoryStore(() => clock.now);
   const net = new SimStore(mem);
   const befores = names.map(() => new Before(net));
-  const devices = names.map((n, i) => new Device(n, befores[i], clock, config));
+  const devices = names.map((n, i) => new Device(n, befores[i], clock, { inlineCommitBytes: 0, ...config }));
   return { clock, mem, net, devices, befores };
 }
 
@@ -513,7 +513,7 @@ test('a pack the listing leaves out is asked for by name, once and for one byte,
     delete: (k) => mem.delete(k),
     list: async (prefix, after) => (await mem.list(prefix, after)).filter((o) => !hidden.has(o.key)),
   };
-  const a = new Device('A', lagging, clock);
+  const a = new Device('A', lagging, clock, { inlineCommitBytes: 0 });
   a.fs.put('a.bin', random(3000, 1));
   await a.sync();
   a.fs.put('b.bin', random(3000, 2));
@@ -543,7 +543,7 @@ test('a cleanup whose check fails gives no lists, so what an earlier one found s
     delete: (k) => mem.delete(k),
     list: (prefix, after) => mem.list(prefix, after),
   };
-  const a = new Device('A', flaky, clock);
+  const a = new Device('A', flaky, clock, { inlineCommitBytes: 0 });
   a.fs.put('a.bin', random(3000, 1));
   await a.sync();
   a.fs.put('x.bin', random(3000, 2));

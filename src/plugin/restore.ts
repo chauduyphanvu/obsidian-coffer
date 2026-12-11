@@ -529,7 +529,7 @@ const FINDINGS: [RegExp, string, string][] = [
 ];
 
 /** Whether storing data again from this device's files could help: it cannot bring back what only earlier versions need. */
-export const canRepair = (r: VerifyReport) => r.problems.some((p) => p.object?.startsWith('pack/') && !p.earlier);
+export const canRepair = (r: VerifyReport) => r.problems.some((p) => (p.data || p.object?.startsWith('pack/')) && !p.earlier);
 
 /** A check's report in plain words: what was checked, and each kind of problem once, with the files it affects. */
 export function describeVerify(r: VerifyReport): { ok: boolean; title: string; detail: string; findings: VerifyFinding[] } {
@@ -539,7 +539,7 @@ export function describeVerify(r: VerifyReport): { ok: boolean; title: string; d
   if (!r.problems.length) return { ok: true, title: 'No damage found', detail: checked, findings: [] };
   const found = new Map<number, VerifyFinding>();
   for (const p of r.problems) {
-    const i = p.earlier ? FINDINGS.length - 1 : FINDINGS.findIndex(([re]) => re.test(p.object ?? ''));
+    const i = p.earlier ? FINDINGS.length - 1 : p.data ? 0 : FINDINGS.findIndex(([re]) => re.test(p.object ?? ''));
     let f = found.get(i);
     if (!f) found.set(i, (f = { title: FINDINGS[i][1], detail: FINDINGS[i][2], files: [], tone: p.earlier ? 'warning' : 'critical', messages: [] }));
     f.files.push(...(p.paths ?? p.earlier ?? []));

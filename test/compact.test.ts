@@ -24,7 +24,7 @@ function setup(names = ['A', 'B'], config: Partial<SyncConfig> = {}, store?: (ne
   const clock = { now: T0 };
   const mem = new MemoryStore(() => clock.now);
   const net = new SimStore(mem);
-  const devices = names.map((n) => new Device(n, store ? store(net) : net, clock, config));
+  const devices = names.map((n) => new Device(n, store ? store(net) : net, clock, { inlineCommitBytes: 0, ...config }));
   return { clock, mem, net, devices };
 }
 
@@ -232,7 +232,7 @@ async function daily(days: number[], store: (net: SimStore) => RemoteStore = (ne
   const clock = { now: T0 };
   const mem = new MemoryStore(() => clock.now);
   const net = new SimStore(mem);
-  const devices = days.map((d, i) => new Device('ABC'[i], store(net), clock, { packMaxBlobBytes: 4096, snapshotEvery: 4, retentionDays: d }));
+  const devices = days.map((d, i) => new Device('ABC'[i], store(net), clock, { packMaxBlobBytes: 4096, snapshotEvery: 4, retentionDays: d, inlineCommitBytes: 0 }));
   const [a] = devices;
   for (let day = 0; day < 20; day++) {
     clock.now = T0 + day * DAY + 12 * HOUR;

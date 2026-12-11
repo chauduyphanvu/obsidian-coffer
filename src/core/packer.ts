@@ -38,14 +38,22 @@ export function packRanges(refs: ChunkRef[], gap: number, max: number): PackRang
   return out;
 }
 
+/** Chunks at least this large (below `solo`) pack into a dedicated large-blob stream so deleting big files frees whole packs cleanly. */
+const LARGE_CHUNK_MIN = 64 << 10;
+
+interface Stream {
+  parts: Uint8Array[];
+  size: number;
+  id: string;
+}
+
 export class Packer {
   private repo: Repo;
   private target: number;
   private solo: number;
   private limit: number;
-  private parts: Uint8Array[] = [];
-  private size = 0;
-  private id: string;
+  private small: Stream;
+  private large: Stream;
   private inflight = new Set<Promise<void>>();
   private failure: Error | undefined;
 
@@ -54,30 +62,33 @@ export class Packer {
     this.target = target;
     this.solo = solo;
     this.limit = limit;
-    this.id = repo.newPackId();
+    this.small = { parts: [], size: 0, id: repo.newPackId() };
+    this.large = { parts: [], size: 0, id: repo.newPackId() };
   }
 
   /** Synchronous so that two files racing on the same chunk cannot both add it. */
   add(id: string, sealed: Uint8Array, size: number): ChunkRef {
-    // Large chunks get an object of their own, so deleting a big file frees its space
-    // without waiting for every small note that shared a pack with it to die too.
+    // Chunks at or above `solo` get an object of their own.
     if (sealed.length >= this.solo) {
       const pack = this.repo.newPackId();
       this.upload(pack, sealed);
       return { id, pack, off: 0, len: sealed.length, size };
     }
-    const ref = { id, pack: this.id, off: this.size, len: sealed.length, size };
-    this.parts.push(sealed);
-    this.size += sealed.length;
-    if (this.size >= this.target) this.rotate();
+    const s = sealed.length >= LARGE_CHUNK_MIN ? this.large : this.small;
+    // Rotate before appending when adding this chunk would overshoot `target`, keeping packs strictly <= target.
+    if (s.size > 0 && s.size + sealed.length > this.target) this.rotate(s);
+    const ref = { id, pack: s.id, off: s.size, len: sealed.length, size };
+    s.parts.push(sealed);
+    s.size += sealed.length;
+    if (s.size >= this.target) this.rotate(s);
     return ref;
   }
 
-  private rotate(): void {
-    this.upload(this.id, concat(this.parts));
-    this.parts = [];
-    this.size = 0;
-    this.id = this.repo.newPackId();
+  private rotate(s: Stream): void {
+    this.upload(s.id, concat(s.parts));
+    s.parts = [];
+    s.size = 0;
+    s.id = this.repo.newPackId();
   }
 
   private upload(id: string, data: Uint8Array): void {
@@ -95,7 +106,8 @@ export class Packer {
   }
 
   async flush(): Promise<void> {
-    if (this.size) this.rotate();
+    if (this.small.size) this.rotate(this.small);
+    if (this.large.size) this.rotate(this.large);
     await Promise.all(this.inflight);
     if (this.failure) throw this.failure;
   }

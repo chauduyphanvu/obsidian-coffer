@@ -19,6 +19,8 @@ export interface SyncConfig {
   packTargetBytes: number;
   /** Chunks at least this large are stored as their own object instead of being packed with others. */
   packMaxBlobBytes: number;
+  /** Small commits whose new sealed chunks total at most this many bytes are stored inline inside `log/<seq>` for 1-RTT sync (0 disables). */
+  inlineCommitBytes: number;
   /** Parallel network requests, and files prepared in parallel. */
   concurrency: number;
   /** Uploads are committed in batches of about this many bytes, so an interrupted sync loses at most one batch. */
@@ -49,7 +51,8 @@ export const DEFAULT_CONFIG: SyncConfig = {
   mergeExtensions: ['md', 'markdown', 'txt', 'canvas', 'base'],
   compression: true,
   packTargetBytes: 4 << 20,
-  packMaxBlobBytes: 64 << 10,
+  packMaxBlobBytes: 4 << 20,
+  inlineCommitBytes: 32 << 10,
   concurrency: 6,
   commitBatchBytes: 32 << 20,
   rangeGapBytes: 128 << 10,

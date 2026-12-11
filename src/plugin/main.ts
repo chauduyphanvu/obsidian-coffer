@@ -35,7 +35,7 @@ import { operationAt, planRestore, planUndo, type DeletedFile, type Operation } 
 import type { Entry, RemoteStore, Version } from '../core/types.ts';
 import { checkStore } from '../stores/doctor.ts';
 import { openRemote } from '../stores/open.ts';
-import { preparePublish, publishPrepared, type Prepared } from '../publish/publish.ts';
+import type { Prepared } from '../publish/publish.ts';
 import { PUBLISH, type VaultReader } from '../publish/site.ts';
 import { arrivalLine, type Self } from './activity.ts';
 import { BranchesModal } from './branches.ts';
@@ -81,7 +81,6 @@ import {
   type Settings,
   type Share,
 } from './settings.ts';
-import { PublishModal } from './publish-ui.ts';
 import { IDS, SetupModal, type Keys } from './setup.ts';
 import {
   followRename,
@@ -304,9 +303,30 @@ export default class CofferPlugin extends Plugin {
   private liveAt = 0;
   private lookup = (name: string) => this.secret(name);
 
-  async onload(): Promise<void> {
+  /** Set by `boot.ts` to hand off early `'resolved'` capture once `main.ts` attaches its own listener. */
+  takeInitialResolved?: () => boolean;
+  /** Resolves once async `onload()` registration finishes (awaited by `CofferBoot.onload()`). */
+  ready?: Promise<void>;
+  private unloaded = false;
+
+  abortBoot(): void {
+    this.unloaded = true;
+  }
+
+  onload(): Promise<void> {
+    this.unloaded = false;
+    this.ready = this.start();
+    return this.ready;
+  }
+
+  onunload(): void {
+    this.unloaded = true;
+  }
+
+  private async start(): Promise<void> {
     const loadedLate = this.app.workspace.layoutReady;
     this.settings = loadSettings((await this.loadData()) as Partial<Settings> | null, Platform.isMobile);
+    if (this.unloaded) return;
     // Registered before the layout is ready, so that the first time Obsidian has read the whole vault is not missed.
     this.catalog = new ObsidianCatalog(this.app);
     this.registerEvent(
@@ -315,9 +335,16 @@ export default class CofferPlugin extends Plugin {
         this.linksRead();
       }),
     );
+    const resolvedEarly = this.takeInitialResolved?.() ?? false;
+    this.takeInitialResolved = undefined;
+    if (resolvedEarly) {
+      this.catalogReady();
+      this.linksRead();
+    }
     if (!this.settings.deviceName) {
       this.settings.deviceName = `${Platform.isMobile ? 'mobile' : 'desktop'}-${Math.random().toString(16).slice(2, 6)}`;
       await this.saveData(this.settings);
+      if (this.unloaded) return;
     }
     this.addSettingTab(new SettingsTab(this.app, this));
     this.statusEl = this.addStatusBarItem();
@@ -441,7 +468,7 @@ export default class CofferPlugin extends Plugin {
       id: 'publish-site',
       name: 'Publish notes to the website…',
       callback: () => {
-        if (this.siteConfigured()) new PublishModal(this.app, this).open();
+        if (this.siteConfigured()) void import('./publish-ui.ts').then(({ PublishModal }) => new PublishModal(this.app, this).open());
         else new Notice("Choose where the website goes first, in Coffer's settings under Website.");
       },
     });
@@ -501,6 +528,7 @@ export default class CofferPlugin extends Plugin {
       this.progressNotice?.hide();
     });
     this.app.workspace.onLayoutReady(() => {
+      if (this.unloaded) return;
       // `places` are the ids of the places the change is in: a place paused before a mass delete may sync again.
       const changed = (...places: (string | string[])[]) => {
         for (const id of places.flat()) this.pauses.lift(id);
@@ -2129,6 +2157,7 @@ export default class CofferPlugin extends Plugin {
     };
     const keptOut = this.keptOut();
     const except = siteExcept(site);
+    const { preparePublish } = await import('../publish/publish.ts');
     const prepared = await preparePublish(reader, store, { title: site.title, home: site.home, whole: site.whole, excluded: (key) => keptOut(key) || except(key) });
     return { prepared, store };
   }
@@ -2138,6 +2167,7 @@ export default class CofferPlugin extends Plugin {
     if (this.publishing) throw new Error('The website is already being published.');
     this.publishing = true;
     try {
+      const { publishPrepared } = await import('../publish/publish.ts');
       await publishPrepared(store, prepared, { onProgress });
       this.settings.site.lastPublished = Date.now();
       // Not `saveSettings`, which would take the engine away from a sync that is running.

@@ -7,7 +7,6 @@ import type CofferPlugin from './main.ts';
 import { resolveConflict } from './resolve.ts';
 import { describeStorage, hasStorageAddress, labelOf, parseNumberSetting, passphraseProblem, siteAtVaultStorage, type Share } from './settings.ts';
 import { WhatsSharedModal } from './byproperty-ui.ts';
-import { PublishModal } from './publish-ui.ts';
 import { momentLabel } from './restore.ts';
 import { SetupModal } from './setup.ts';
 import { BranchesModal, switchToMain } from './branches.ts';
@@ -442,7 +441,7 @@ export class SettingsTab extends PluginSettingTab {
                     setting.setDesc(lastPublished(site().lastPublished));
                     publish.setDisabled(!plugin.siteConfigured() || siteAtVaultStorage(site(), plugin.settings));
                   };
-                  setting.addButton((b) => (publish = b.setButtonText('Publish…').onClick(() => new PublishModal(this.app, plugin).open())));
+                  setting.addButton((b) => (publish = b.setButtonText('Publish…').onClick(() => void import('./publish-ui.ts').then(({ PublishModal }) => new PublishModal(this.app, plugin).open()))));
                   draw();
                   // Keys typed on this page, and a publish finishing, change both.
                   return plugin.onChange(draw);

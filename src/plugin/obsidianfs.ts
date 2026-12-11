@@ -1,4 +1,5 @@
 import { TFile, TFolder, Vault, getLinkpath, requestUrl, type App, type TAbstractFile } from 'obsidian';
+import { pool } from '../core/bytes.ts';
 import { vaultKey } from '../core/paths.ts';
 import { PROPERTY, readAlready, type Catalog } from './byproperty.ts';
 import { loadState, removeState, saveState, writeWhole } from './statefile.ts';
@@ -37,6 +38,10 @@ export class ObsidianFS implements FolderFS {
   private includeConfig: boolean;
   private mounts: () => string[];
   private configFiles?: { at: number; files: LocalFile[] };
+  /** Folders known to exist in the vault, avoiding redundant `adapter.exists` calls on bulk writes. */
+  private knownDirs = new Set<string>();
+  /** Deduplicates concurrent `mkdir` calls for the same folder during parallel writes. */
+  private makingDirs = new Map<string, Promise<void>>();
 
   /** `mounts` are the shared folders: tidying up after a removal never takes one away, even when it is left empty. */
   constructor(app: App, includeConfig: boolean, mounts: () => string[]) {
@@ -74,13 +79,12 @@ export class ObsidianFS implements FolderFS {
       const adapter = this.app.vault.adapter;
       const walk = async (dir: string) => {
         const listing = await adapter.list(dir);
-        for (const path of listing.files) {
+        await pool(listing.files, 8, async (path) => {
           const s = await adapter.stat(path);
           if (s?.type === 'file') files.push({ path, size: s.size, mtime: s.mtime });
-        }
-        for (const folder of listing.folders) {
-          if (!folder.endsWith('/node_modules')) await walk(folder);
-        }
+        });
+        const sub = listing.folders.filter((folder) => !folder.endsWith('/node_modules'));
+        await pool(sub, 4, walk);
       };
       await walk(this.app.vault.configDir);
       this.configFiles = { at: Date.now(), files };
@@ -92,23 +96,64 @@ export class ObsidianFS implements FolderFS {
     return new Uint8Array(await this.app.vault.adapter.readBinary(path));
   }
 
-  private async makeFolders(path: string): Promise<void> {
+  /** Ensures every parent folder of `path` exists; returns true when satisfied purely from the cache. */
+  private async makeFolders(path: string, retry = true): Promise<boolean> {
+    const slash = path.lastIndexOf('/');
+    if (slash <= 0) return false;
+    const parent = path.slice(0, slash);
+    if (this.knownDirs.has(parent)) return true;
     const adapter = this.app.vault.adapter;
-    const parts = path.split('/');
-    for (let i = 1; i < parts.length; i++) {
-      const dir = parts.slice(0, i).join('/');
-      if (!(await adapter.exists(dir))) await adapter.mkdir(dir);
+    const parts = parent.split('/');
+    let dir = '';
+    let skipped = false;
+    for (let i = 0; i < parts.length; i++) {
+      dir = i ? `${dir}/${parts[i]}` : parts[i];
+      if (this.knownDirs.has(dir)) {
+        skipped = true;
+        continue;
+      }
+      let pending = this.makingDirs.get(dir);
+      if (!pending) {
+        const target = dir;
+        pending = (async () => {
+          if (!(await adapter.exists(target))) await adapter.mkdir(target);
+          this.knownDirs.add(target);
+        })().finally(() => {
+          if (this.makingDirs.get(target) === pending) this.makingDirs.delete(target);
+        });
+        this.makingDirs.set(target, pending);
+      }
+      try {
+        await pending;
+      } catch (e) {
+        this.knownDirs.clear();
+        if (skipped && retry) return this.makeFolders(path, false);
+        throw e;
+      }
     }
+    return false;
   }
 
   async write(path: string, data: Uint8Array, mtime?: number): Promise<FileStat> {
     const adapter = this.app.vault.adapter;
-    await this.makeFolders(path);
+    const cached = await this.makeFolders(path);
     const buffer = toBuffer(data);
+    const doWrite = () => writeWhole((p) => adapter.stat(p), path, data.length, () => adapter.writeBinary(path, buffer, mtime === undefined ? undefined : { mtime }));
     try {
-      const s = await writeWhole((p) => adapter.stat(p), path, data.length, () => adapter.writeBinary(path, buffer, mtime === undefined ? undefined : { mtime }));
+      const s = await doWrite();
       return { size: s.size, mtime: s.mtime };
     } catch (e) {
+      this.knownDirs.clear();
+      if (cached) {
+        try {
+          await this.makeFolders(path);
+          const s = await doWrite();
+          return { size: s.size, mtime: s.mtime };
+        } catch (e2) {
+          await adapter.remove(path).catch(() => undefined);
+          throw e2;
+        }
+      }
       // What is there is neither the old file nor the new one: gone, the next sync downloads it again; left, it would be taken for an edit made here.
       await adapter.remove(path).catch(() => undefined);
       throw e;
@@ -135,10 +180,20 @@ export class ObsidianFS implements FolderFS {
   /** Through the vault, so a tab showing the file follows it; links to it are left as they are, since the device that moved it updates them. */
   async rename(from: string, to: string): Promise<FileStat> {
     const adapter = this.app.vault.adapter;
-    await this.makeFolders(to);
-    const file = lookup(this.app, from);
-    if (file instanceof TFile) await this.app.vault.rename(file, to);
-    else await adapter.rename(from, to);
+    const cached = await this.makeFolders(to);
+    const doRename = async () => {
+      const file = lookup(this.app, from);
+      if (file instanceof TFile) await this.app.vault.rename(file, to);
+      else await adapter.rename(from, to);
+    };
+    try {
+      await doRename();
+    } catch (e) {
+      this.knownDirs.clear();
+      if (!cached) throw e;
+      await this.makeFolders(to);
+      await doRename();
+    }
     await this.tidy(from);
     const s = await adapter.stat(to);
     if (!s) throw new Error(`Could not move ${from} to ${to}`);
@@ -158,6 +213,7 @@ export class ObsidianFS implements FolderFS {
         if (listing.files.length || listing.folders.length) break;
         // Non-recursive rmdir fails with EISDIR on desktop; the folder was just checked to be empty.
         await adapter.rmdir(dir, true);
+        this.knownDirs.delete(dir);
       }
     } catch {
       // The file is gone, which is what matters.

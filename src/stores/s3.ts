@@ -1,3 +1,4 @@
+import { utf8Dec } from '../core/bytes.ts';
 import type { ObjectInfo, RemoteStore } from '../core/types.ts';
 import { fetchHttp, rangeHeader, unescapeXml, type Http, type HttpResponse } from './http.ts';
 import { permanentError } from './retry.ts';
@@ -17,6 +18,12 @@ export interface S3Config {
 }
 
 const EMPTY_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const RE_CONTENTS = /<Contents>([\s\S]*?)<\/Contents>/g;
+const RE_KEY = /<Key>([^<]*)<\/Key>/;
+const RE_SIZE = /<Size>([^<]*)<\/Size>/;
+const RE_MOD = /<LastModified>([^<]*)<\/LastModified>/;
+const RE_TRUNCATED = /<IsTruncated>true<\/IsTruncated>/;
+const RE_TOKEN = /<NextContinuationToken>([^<]*)</;
 
 export class S3Store implements RemoteStore {
   private cfg: S3Config;
@@ -60,7 +67,7 @@ export class S3Store implements RemoteStore {
   }
 
   private fail(res: HttpResponse, what: string): never {
-    const text = new TextDecoder().decode(res.body.subarray(0, 600));
+    const text = utf8Dec.decode(res.body.subarray(0, 600));
     const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1];
     throw permanentError(`S3 ${what} failed with HTTP ${res.status}${code ? ` (${code})` : ''}`);
   }
@@ -70,6 +77,7 @@ export class S3Store implements RemoteStore {
     const headers = range ? rangeHeader(range) : {};
     const res = await this.request('GET', key, {}, headers);
     if (res.status === 404) return null;
+    if (range && res.status === 416) return new Uint8Array(0);
     if (res.status !== 200 && res.status !== 206) this.fail(res, `GET ${key}`);
     return res.body;
   }
@@ -97,16 +105,16 @@ export class S3Store implements RemoteStore {
       else if (startAfter) query['start-after'] = this.prefix + startAfter;
       const res = await this.request('GET', null, query, {});
       if (res.status !== 200) this.fail(res, `LIST ${prefix}`);
-      const xml = new TextDecoder().decode(res.body);
-      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-        const field = (name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(m[1])?.[1] ?? '';
+      const xml = utf8Dec.decode(res.body);
+      for (const m of xml.matchAll(RE_CONTENTS)) {
+        const block = m[1];
         out.push({
-          key: unescapeXml(field('Key')).slice(this.prefix.length),
-          size: Number(field('Size')),
-          modified: Date.parse(field('LastModified')),
+          key: unescapeXml(RE_KEY.exec(block)?.[1] ?? '').slice(this.prefix.length),
+          size: Number(RE_SIZE.exec(block)?.[1] ?? ''),
+          modified: Date.parse(RE_MOD.exec(block)?.[1] ?? ''),
         });
       }
-      token = /<IsTruncated>true<\/IsTruncated>/.test(xml) ? unescapeXml(/<NextContinuationToken>([^<]*)</.exec(xml)?.[1] ?? '') : undefined;
+      token = RE_TRUNCATED.test(xml) ? unescapeXml(RE_TOKEN.exec(xml)?.[1] ?? '') : undefined;
     } while (token);
     return out;
   }

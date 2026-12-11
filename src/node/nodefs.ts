@@ -1,5 +1,6 @@
 import { mkdir, readFile, readdir, rename, rmdir, stat, unlink, utimes, writeFile, open } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
+import { pool } from '../core/bytes.ts';
 import type { FileStat, LocalFS, LocalFile, ObjectInfo, RemoteStore, StateStore } from '../core/types.ts';
 
 const toStat = (s: { size: number; mtimeMs: number }): FileStat => ({ size: s.size, mtime: Math.floor(s.mtimeMs) });
@@ -23,6 +24,8 @@ export class NodeFS implements LocalFS {
    * once a watcher asks (`rememberOwn`), and each only for `ECHO_MS` after it settled.
    */
   private own?: Map<string, Left>;
+  /** Directories known to exist under `root`, so bulk writes skip redundant `mkdir` syscalls. Cleared on `tidy` or ENOENT. */
+  private dirs = new Set<string>();
   constructor(root: string) {
     this.root = root;
   }
@@ -98,12 +101,27 @@ export class NodeFS implements LocalFS {
     return done;
   }
 
+  private async ensureDir(dir: string): Promise<void> {
+    if (this.dirs.has(dir)) return;
+    await mkdir(dir, { recursive: true });
+    this.dirs.add(dir);
+  }
+
   private async put(path: string, data: Uint8Array, mtime?: number): Promise<FileStat> {
     const abs = this.abs(path);
-    await mkdir(dirname(abs), { recursive: true });
+    const dir = dirname(abs);
+    await this.ensureDir(dir);
     // Write beside the target and rename, so a crash never leaves a half-written note.
     const tmp = `${abs}${TMP}`;
-    await writeFile(tmp, data);
+    try {
+      await writeFile(tmp, data);
+    } catch (e) {
+      if (!missing(e)) throw e;
+      // Directory may have been removed externally since we cached it.
+      this.dirs.delete(dir);
+      await this.ensureDir(dir);
+      await writeFile(tmp, data);
+    }
     if (mtime !== undefined) await utimes(tmp, mtime / 1000, mtime / 1000);
     await rename(tmp, abs);
     return toStat(await stat(abs));
@@ -132,8 +150,17 @@ export class NodeFS implements LocalFS {
 
   private async move(from: string, to: string): Promise<FileStat> {
     const [a, b] = [this.abs(from), this.abs(to)];
-    await mkdir(dirname(b), { recursive: true });
-    await rename(a, b);
+    const dir = dirname(b);
+    const cached = this.dirs.has(dir);
+    await this.ensureDir(dir);
+    try {
+      await rename(a, b);
+    } catch (e) {
+      if (!cached || !missing(e)) throw e;
+      this.dirs.delete(dir);
+      await this.ensureDir(dir);
+      await rename(a, b);
+    }
     await this.tidy(dirname(a));
     return toStat(await stat(b));
   }
@@ -143,6 +170,7 @@ export class NodeFS implements LocalFS {
     for (; dir.length > this.root.length && dir.startsWith(this.root + sep); dir = dirname(dir)) {
       try {
         await rmdir(dir);
+        this.dirs.delete(dir);
       } catch {
         break; // not empty
       }
@@ -188,6 +216,7 @@ export class FolderStore implements RemoteStore {
   private root: string;
   private create: boolean;
   private seen = false;
+  private dirs = new Set<string>();
   constructor(root: string, opts: { create?: boolean } = {}) {
     this.root = resolve(root);
     this.create = opts.create ?? true;
@@ -245,19 +274,34 @@ export class FolderStore implements RemoteStore {
 
   async put(key: string, data: Uint8Array, opts?: { ifNoneMatch?: boolean }): Promise<boolean> {
     const abs = this.abs(key);
-    await this.mkdirIn(dirname(abs));
-    if (opts?.ifNoneMatch) {
-      try {
-        await writeFile(abs, data, { flag: 'wx' });
-        return true;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
-        throw e;
-      }
+    const dir = dirname(abs);
+    if (!this.dirs.has(dir)) {
+      await this.mkdirIn(dir);
+      this.dirs.add(dir);
     }
-    await writeFile(`${abs}.tmp`, data);
-    await rename(`${abs}.tmp`, abs);
-    return true;
+    const write = async () => {
+      if (opts?.ifNoneMatch) {
+        try {
+          await writeFile(abs, data, { flag: 'wx' });
+          return true;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+          throw e;
+        }
+      }
+      await writeFile(`${abs}.tmp`, data);
+      await rename(`${abs}.tmp`, abs);
+      return true;
+    };
+    try {
+      return await write();
+    } catch (e) {
+      if (!missing(e)) throw e;
+      this.dirs.clear();
+      await this.mkdirIn(dir);
+      this.dirs.add(dir);
+      return write();
+    }
   }
 
   async delete(key: string): Promise<void> {
@@ -277,13 +321,17 @@ export class FolderStore implements RemoteStore {
       await this.checkRoot();
       return [];
     }
-    const out: ObjectInfo[] = [];
+    const wanted: string[] = [];
     for (const name of names.sort()) {
       const key = `${dir}/${name}`;
       if (key <= startAfter || name.endsWith('.tmp')) continue;
-      const s = await stat(this.abs(key));
-      out.push({ key, size: s.size, modified: Math.floor(s.mtimeMs) });
+      wanted.push(key);
     }
+    const out: ObjectInfo[] = new Array<ObjectInfo>(wanted.length);
+    await pool(wanted, 32, async (key, i) => {
+      const s = await stat(this.abs(key));
+      out[i] = { key, size: s.size, modified: Math.floor(s.mtimeMs) };
+    });
     return out;
   }
 }

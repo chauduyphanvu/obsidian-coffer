@@ -374,12 +374,12 @@ test('checking that the newest commit is still there costs one more read, at sta
   b.fs.put('a.md', 'x\ny\n');
   net.reset();
   await b.sync();
-  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 2, 0]);
+  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 1, 0]);
   clock.now += HOUR;
   b.fs.put('a.md', 'x\ny\nz\n');
   net.reset();
   await b.sync();
-  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 2, 0]);
+  assert.deepEqual([net.stats.get, net.stats.put, net.stats.list], [1, 1, 0]);
   assert.equal(await reads(), 2, 'that check counts: the next sync does not read the newest commit again');
 });
 
@@ -575,7 +575,7 @@ test('a compaction move written onto a log cut back meanwhile is taken back', as
   const clock = { now: 1_800_000_000_000 };
   const mem = new MemoryStore(() => clock.now);
   const tap = new Tap(mem);
-  const a = new Device('A', tap, clock, { snapshotEvery: 10 });
+  const a = new Device('A', tap, clock, { snapshotEvery: 10, inlineCommitBytes: 0 });
   for (let i = 0; i < 10; i++) {
     a.fs.put(`n${i}.md`, `# Note ${i}\n\n${'Some text that is the same in every note. '.repeat(3)}\n${i}\n`);
     await a.sync();

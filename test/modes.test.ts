@@ -733,7 +733,7 @@ test('cleanup, a passphrase change and the history of a device that only reads w
 
 test('a file edited on this device between the plan and the write keeps its newer content and is listed as unsent next time', async () => {
   for (const [name, edit, merged] of [['another paragraph', 'one\n\ntwo\n\nthree\n\nmine\n', true], ['the same line', 'my one\n\ntwo\n\nthree\n', false]] as const) {
-    const { a, b, tapB, netB } = setup({ readOnly: true });
+    const { a, b, tapB, netB } = setup({ readOnly: true }, { inlineCommitBytes: 0 });
     a.fs.put('n.md', 'one\n\ntwo\n\nthree\n');
     await a.sync();
     await b.sync();
