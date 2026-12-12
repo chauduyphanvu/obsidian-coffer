@@ -32,6 +32,7 @@ export function planChanges(
   tooLargeHere: Set<string> = new Set(),
   keys?: Set<string>,
   defer?: (key: string, r: Entry) => boolean,
+  bothGone?: Map<string, Entry>,
 ): Plan {
   const pushes: Local[] = [];
   const pushDeletes: string[] = [];
@@ -68,7 +69,10 @@ export function planChanges(
     } else if (!localTouched) {
       if (r) pulls.push(key);
       else pullDeletes.push(key);
-    } else if (!l && !r) st.synced.delete(key);
+    } else if (!l && !r) {
+      if (s) bothGone?.set(key, s.entry);
+      st.synced.delete(key);
+    }
     else if (!l) pulls.push(key); // deleted here, edited elsewhere: the edit wins
     else if (!r) pushes.push(l); // edited here, deleted elsewhere: the edit wins
     else conflicts.push(key);

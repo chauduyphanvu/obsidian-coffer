@@ -1278,3 +1278,162 @@ test('a download that left an empty file, recorded as fine by an older version, 
   await a.sync();
   assert.equal(a.fs.text('other.md'), '');
 });
+
+test('a file only touched locally takes remote edits and deletions cleanly, even when non-optimistic or binary', async () => {
+  const { devices: [a, b] } = setup(['A', 'B'], { conflictStrategy: 'copy' });
+  const orig = random(300_000, 11);
+  const edited = random(300_000, 12);
+  a.fs.put('photo.png', orig);
+  a.fs.put('note.md', 'original\n');
+  a.fs.put('doomed.md', 'gone soon\n');
+  await a.sync();
+  await b.sync();
+
+  a.fs.put('photo.png', edited);
+  a.fs.put('note.md', 'updated on A\n');
+  a.fs.files.delete('doomed.md');
+  await a.sync();
+
+  // Bring B past the optimistic path (as after a poll/view) and touch all three files with identical bytes.
+  await b.engine.view();
+  b.fs.put('photo.png', orig);
+  b.fs.put('note.md', 'original\n');
+  b.fs.put('doomed.md', 'gone soon\n');
+  const r = await b.sync();
+  await a.sync();
+  assert.deepEqual(r.conflictCopies, []);
+  assert.equal(r.errors.length, 0);
+  assert.deepEqual(b.fs.files.get('photo.png')!.data, edited);
+  assert.equal(b.fs.text('note.md'), 'updated on A\n');
+  assert.equal(b.fs.files.has('doomed.md'), false);
+  assert.deepEqual(b.snapshot(), a.snapshot());
+});
+
+test('move+edit under CAS race, concurrent move to the same target with edits, and folder rename with a new file all resolve cleanly', async () => {
+  const { devices: [a, b] } = setup();
+  const shared = 'shared content in two files\n';
+  a.fs.put('old/note.md', shared);
+  a.fs.put('backup/copy.md', shared);
+  a.fs.put('Inbox/idea.md', '# Idea\n\nSection 1\n\nSection 2\n');
+  a.fs.put('Projects/Alpha/one.md', 'one\n');
+  a.fs.put('Projects/Alpha/two.md', 'two\n');
+  await a.sync();
+  await b.sync();
+
+  // 1. A edits old/note.md and commits; B moves old/note.md -> new/note.md (optimistic CAS race with live shared chunk).
+  a.fs.put('old/note.md', `${shared}edited on A\n`);
+  // 2. Both move Inbox/idea.md -> Projects/idea.md and edit different sections.
+  a.fs.files.delete('Inbox/idea.md');
+  a.fs.put('Projects/idea.md', '# Idea\n\nSection 1 A\n\nSection 2\n');
+  // 3. A renames folder Projects/Alpha -> Archive/Alpha; B adds a new file under Projects/Alpha.
+  a.fs.files.set('Archive/Alpha/one.md', a.fs.files.get('Projects/Alpha/one.md')!);
+  a.fs.files.delete('Projects/Alpha/one.md');
+  a.fs.files.set('Archive/Alpha/two.md', a.fs.files.get('Projects/Alpha/two.md')!);
+  a.fs.files.delete('Projects/Alpha/two.md');
+  await a.sync();
+
+  b.fs.files.set('new/note.md', b.fs.files.get('old/note.md')!);
+  b.fs.files.delete('old/note.md');
+  b.fs.files.delete('Inbox/idea.md');
+  b.fs.put('Projects/idea.md', '# Idea\n\nSection 1\n\nSection 2 B\n');
+  b.fs.put('Projects/Alpha/three.md', 'three\n');
+
+  const r = await b.sync();
+  await a.sync();
+  await b.sync();
+  assert.deepEqual(r.conflictCopies, []);
+  assert.deepEqual(b.snapshot(), a.snapshot());
+  assert.deepEqual(Object.keys(a.snapshot()).sort(), [
+    'Archive/Alpha/one.md',
+    'Archive/Alpha/three.md',
+    'Archive/Alpha/two.md',
+    'Projects/idea.md',
+    'backup/copy.md',
+    'new/note.md',
+  ]);
+  assert.equal(a.fs.text('new/note.md'), `${shared}edited on A\n`);
+  assert.equal(a.fs.text('Projects/idea.md'), '# Idea\n\nSection 1 A\n\nSection 2 B\n');
+});
+
+test('folder-rename following handles edited files in the renamed folder, and never hijacks Inbox filing or root moves', async () => {
+  const { devices: [a, b] } = setup();
+  // Case 1: Projects/Beta has 1 file that A moves to Archive/Beta while B edits it AND adds a second file.
+  a.fs.put('Projects/Beta/one.md', 'beta one\n');
+  // Case 2: Inbox/receipt.md filed into existing Finance/ folder, and Single/solo.md moved to vault root.
+  a.fs.put('Inbox/receipt.md', 'receipt\n');
+  a.fs.put('Finance/2025.md', 'budget\n');
+  a.fs.put('Single/solo.md', 'solo\n');
+  // Case 3: Deleted empty-frontmatter Old/index.md must not act as base for unrelated New/index.md notes.
+  a.fs.put('Old/index.md', '---\ntags: [old]\n---\n');
+  await a.sync();
+  await b.sync();
+
+  a.fs.files.set('Archive/Beta/one.md', a.fs.files.get('Projects/Beta/one.md')!);
+  a.fs.files.delete('Projects/Beta/one.md');
+  a.fs.files.set('Finance/receipt.md', a.fs.files.get('Inbox/receipt.md')!);
+  a.fs.files.delete('Inbox/receipt.md');
+  a.fs.files.set('solo.md', a.fs.files.get('Single/solo.md')!);
+  a.fs.files.delete('Single/solo.md');
+  a.fs.files.delete('Old/index.md');
+  a.fs.put('New/index.md', '---\nauthor: Alice\n---\nDraft A\n');
+  await a.sync();
+
+  b.fs.put('Projects/Beta/one.md', 'beta one\nedited on B\n');
+  b.fs.put('Projects/Beta/two.md', 'beta two\n');
+  b.fs.put('Inbox/groceries.md', 'milk\n');
+  b.fs.put('Single/other.md', 'stay in Single\n');
+  b.fs.files.delete('Old/index.md');
+  b.fs.put('New/index.md', '---\ntopic: Tech\n---\nDraft B\n');
+
+  const r = await b.sync();
+  await a.sync();
+  await b.sync();
+  assert.deepEqual(b.snapshot(), a.snapshot());
+  // Beta's new file followed the renamed folder even though one.md was also edited on B.
+  assert.equal(a.fs.text('Archive/Beta/one.md'), 'beta one\nedited on B\n');
+  assert.equal(a.fs.text('Archive/Beta/two.md'), 'beta two\n');
+  // Inbox filing into existing Finance/ and move to vault root did NOT hijack unrelated new files.
+  assert.equal(a.fs.text('Inbox/groceries.md'), 'milk\n');
+  assert.equal(a.fs.text('Single/other.md'), 'stay in Single\n');
+  // Unrelated New/index.md notes conflicted safely instead of using Old/index.md's --- fences as a fake base.
+  assert.equal(r.conflictCopies.length, 1);
+  assert.match(r.conflictCopies[0], /^New\/index \(conflict B \d{8}-\d{6}\)\.md$/);
+});
+
+test('concurrent same-target move with conflicting EOF edit creates a conflict copy, and new .base files never splice invalid YAML', async () => {
+  const { devices: [a, b, c] } = setup(['A', 'B', 'C']);
+  a.fs.put('Inbox/plan.md', '# Q4 Plan\n## Goals\nShip v1\n## Owner\nAlice\n');
+  a.fs.put('Projects/Alpha/one.md', 'alpha one\n');
+  a.fs.put('Other/copy.md', 'duplicate payload\n');
+  await a.sync();
+  await b.sync();
+  await c.sync();
+
+  // 1. Both move Inbox/plan.md -> Projects/plan.md with conflicting EOF edit: must NOT fall through to mergeAdded.
+  a.fs.files.delete('Inbox/plan.md');
+  a.fs.put('Projects/plan.md', '# Q4 Plan\n## Goals\nShip v1\n## Owner\nBob\n');
+  // 2. Both independently create Projects.base with incompatible YAML indentation: must conflict rather than splice.
+  a.fs.put('Projects.base', 'views:\n  - type: table\n    name: Table\nformulas:\n  age: "now()"\n');
+  // 3. A renames Projects/Alpha -> Archive/Alpha.
+  a.fs.files.set('Archive/Alpha/one.md', a.fs.files.get('Projects/Alpha/one.md')!);
+  a.fs.files.delete('Projects/Alpha/one.md');
+  await a.sync();
+
+  b.fs.files.delete('Inbox/plan.md');
+  b.fs.put('Projects/plan.md', '# Q4 Plan\n## Goals\nShip v1\n## Owner\nCharlie\n');
+  b.fs.put('Projects.base', 'views:\n  - type: table\n    name: Table\n    limit: 50\n');
+  // Hinted sync on B creates Projects/Alpha/three.md (reusing Other/copy.md's chunk) while C deletes Other/copy.md on CAS race.
+  b.fs.put('Projects/Alpha/three.md', 'duplicate payload\n');
+  await c.sync();
+  c.fs.files.delete('Other/copy.md');
+  await c.sync();
+
+  const r = await b.engine.sync({ changed: ['Inbox/plan.md', 'Projects/plan.md', 'Projects.base', 'Projects/Alpha/three.md'] });
+  await a.sync();
+  await b.sync();
+  assert.deepEqual(b.snapshot(), a.snapshot());
+  assert.equal(r.conflictCopies.length, 2);
+  assert.ok(r.conflictCopies.some((p) => p.startsWith('Projects/plan (conflict B ')));
+  assert.ok(r.conflictCopies.some((p) => p.startsWith('Projects (conflict B ') && p.endsWith('.base')));
+  assert.equal(a.fs.text('Archive/Alpha/three.md'), 'duplicate payload\n');
+});

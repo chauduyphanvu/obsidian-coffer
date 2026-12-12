@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { merge3, mergeAdded, mergeCanvas, mergeNote, words } from '../src/core/merge.ts';
+import { merge3, mergeAdded, mergeAddedCanvas, mergeByLines, mergeCanvas, mergeJson, mergeNote, words } from '../src/core/merge.ts';
 import { rng } from '../src/testing/netsim.ts';
 
 test('merge3 by words: different sentences of one paragraph merge', () => {
@@ -483,4 +483,106 @@ test('mergeAdded keeps the version that holds all of the other, and nothing when
   assert.equal(mergeAdded('a\nb\n', 'b\na\n'), null);
   // Trailing spaces and a missing last newline do not matter.
   assert.equal(mergeAdded('one  \ntwo', 'one\ntwo\nthree\n'), 'one\ntwo\nthree\n');
+});
+
+test('merge3 and mergeByLines merge independent edits to adjacent lines, while boundary insertions still conflict', () => {
+  assert.equal(merge3('alpha beta\ngamma delta\n', 'alpha BETA\ngamma delta\n', 'alpha beta\nGAMMA delta\n'), 'alpha BETA\nGAMMA delta\n');
+  assert.equal(merge3('milk\neggs\nbread\n', 'oat\neggs\nbread\n', 'milk\ncheese\nbread\n'), 'oat\ncheese\nbread\n');
+  assert.equal(merge3('first\nsecond\nthird\n', 'second\nthird\n', 'first\nSECOND\nthird\n'), 'SECOND\nthird\n');
+  assert.equal(mergeByLines('views:\n  - type: table\n    name: Table\n    limit: 50\n', 'views:\n  - type: table\n    name: Board\n    limit: 50\n', 'views:\n  - type: table\n    name: Table\n    limit: 100\n'), 'views:\n  - type: table\n    name: Board\n    limit: 100\n');
+  // An insertion immediately adjacent to a replaced line still conflicts.
+  assert.equal(merge3('- a\n- b\n- c\n', '- a\n- x\n- c\n', '- a\n- b\n- y\n- c\n'), null);
+});
+
+test('merge3 merges large diffs past MAX_D via unique Patience anchors', () => {
+  const middle = Array.from({ length: 80 }, (_, i) => `Unique middle line ${i}.\n`).join('');
+  const base = `Top v1.\n${middle}`;
+  const ours = `Top v2.\n${middle}${Array.from({ length: 2500 }, (_, i) => `Pasted ${i}.\n`).join('')}`;
+  const theirs = base.replace('Unique middle line 40.\n', 'Unique middle line 40 EDITED.\n');
+  const merged = merge3(base, ours, theirs);
+  assert.notEqual(merged, null);
+  assert.ok(merged!.startsWith('Top v2.\n'));
+  assert.ok(merged!.includes('Unique middle line 40 EDITED.\n'));
+  assert.ok(merged!.includes('Pasted 2499.\n'));
+});
+
+test('mergeNote handles frontmatter blank lines, quoted colons, scalar-to-list promotion, BOM, and body appends when properties are added or removed', () => {
+  // Blank line inside frontmatter after a list.
+  assert.equal(
+    mergeNote('---\ntags:\n  - work\n\ntitle: Note\n---\nBody\n', '---\ntags:\n  - work\n  - urgent\n\ntitle: Note\n---\nBody\n', '---\ntags:\n  - work\n  - home\n\ntitle: Note\n---\nBody\n'),
+    '---\ntags:\n  - work\n  - home\n  - urgent\n\ntitle: Note\n---\nBody\n',
+  );
+  // Quoted list items containing colons (aliases / wikilinks).
+  assert.equal(
+    mergeNote('---\naliases:\n  - "Guide: Intro"\n---\nBody\n', '---\naliases:\n  - "Guide: Intro"\n  - "Guide: Part 1"\n---\nBody\n', '---\naliases:\n  - "Guide: Intro"\n  - "Guide: Part 2"\n---\nBody\n'),
+    '---\naliases:\n  - "Guide: Intro"\n  - "Guide: Part 2"\n  - "Guide: Part 1"\n---\nBody\n',
+  );
+  // Null or single scalar base promoted to a list on both sides.
+  assert.equal(mergeNote('---\ntags: null\n---\nBody\n', '---\ntags:\n  - a\n---\nBody\n', '---\ntags:\n  - b\n---\nBody\n'), '---\ntags:\n  - b\n  - a\n---\nBody\n');
+  assert.equal(mergeNote('---\ntags: work\n---\nBody\n', '---\ntags:\n  - work\n  - a\n---\nBody\n', '---\ntags:\n  - work\n  - b\n---\nBody\n'), '---\ntags:\n  - work\n  - b\n  - a\n---\nBody\n');
+  // UTF-8 BOM before opening fence.
+  assert.equal(mergeNote('\uFEFF---\ntags: [a]\n---\nBody\n', '\uFEFF---\ntags: [a, b]\n---\nBody\n', '\uFEFF---\ntags: [a, c]\n---\nBody\n'), '\uFEFF---\ntags: [a, c, b]\n---\nBody\n');
+  // One side adds or removes unchanged frontmatter while both append to the body.
+  assert.equal(mergeNote('# Day\n\n- a\n', '---\ntags: [daily]\n---\n# Day\n\n- a\n- mac\n', '# Day\n\n- a\n- phone\n'), '---\ntags: [daily]\n---\n# Day\n\n- a\n- phone\n- mac\n');
+  assert.equal(mergeNote('---\ntags: [draft]\n---\n# Day\n\n- a\n', '# Day\n\n- a\n- mac\n', '---\ntags: [draft]\n---\n# Day\n\n- a\n- phone\n'), '# Day\n\n- a\n- phone\n- mac\n');
+});
+
+test('mergeAdded combines disjoint template-section insertions and unrelated tail appends, while conflicting tasks still conflict', () => {
+  const tmpl = '# 2026-12-11\n\n## Morning\n\n## Tasks\n';
+  assert.equal(
+    mergeAdded(tmpl.replace('## Morning\n', '## Morning\nSlept well.\n'), tmpl.replace('## Tasks\n', '## Tasks\n- [ ] Buy milk\n')),
+    '# 2026-12-11\n\n## Morning\nSlept well.\n\n## Tasks\n- [ ] Buy milk\n',
+  );
+  const head = '---\ntags:\n  - daily\n---\n# 2026-12-11\n\n## Notes\n';
+  assert.equal(
+    mergeAdded(`${head}- morning thought from mac\n`, `${head}- quick capture from phone\n`),
+    `${head}- quick capture from phone\n- morning thought from mac\n`,
+  );
+  // Conflicting task state still conflicts.
+  assert.equal(mergeAdded('# Day\n\n## Tasks\n- [x] buy milk\n', '# Day\n\n## Tasks\n- [ ] buy milk\n- [ ] call Sam\n'), null);
+  // Moved+ticked task across sections, empty frontmatter fences, non-standard checkboxes, CJK task edits, and numeric values all conflict safely.
+  assert.equal(mergeAdded('# Day\n## Morning\n- [ ] Buy milk\n## Evening\n', '# Day\n## Morning\n## Evening\n- [x] Buy milk\n'), null);
+  assert.equal(mergeAdded('---\n---\nMeeting with Alice\n', '---\n---\nSourdough recipe\n'), null);
+  assert.equal(mergeAdded('# Day\n\n## Tasks\n- [/] x\n', '# Day\n\n## Tasks\n- [ ] x\n'), null);
+  assert.equal(mergeAdded('# Day\n\n## Tasks\n- [x] 買牛奶今天\n', '# Day\n\n## Tasks\n- [ ] 買牛奶明天\n'), null);
+  assert.equal(mergeAdded('# Day\n\n## Weight\n72.5\n', '# Day\n\n## Weight\n73.0\n'), null);
+  // Conflicting Dataview inline fields and non-spliceable structured (.base) YAML conflict safely.
+  assert.equal(mergeAdded('# Note\n## Meta\nStatus:: Waiting on client review\n', '# Note\n## Meta\nStatus:: Ready for final deployment\n'), null);
+  assert.equal(mergeAdded('views:\n  - type: table\n    name: Table\n    limit: 50\n', 'views:\n  - type: table\n    name: Table\nformulas:\n  age: "now()"\n', false), null);
+  // Reordered lines still conflict.
+  assert.equal(mergeAdded('# Day\n\n## Notes\nalpha\nbeta\n', '# Day\n\n## Notes\nbeta\nalpha\n'), null);
+  // Empty vs populated new canvas merges; two populated canvases conflict.
+  assert.equal(mergeAddedCanvas('{"nodes":[],"edges":[]}', obsidian([node('a')])), obsidian([node('a')]));
+  assert.equal(mergeAddedCanvas(obsidian([node('a')]), obsidian([node('b')])), null);
+});
+
+test('merge3 tries exact Myers before Patience on >1000-line repeated files with a moved unique line', () => {
+  const repeated = Array.from({ length: 500 }, (_, i) => `block line ${i % 10}\n`);
+  const base = ['Header v1\n', ...repeated.slice(0, 10), 'ID: 123\n', ...repeated.slice(10), ...repeated, 'Footer v1\n'];
+  const ours = [...base];
+  ours[0] = 'Header v2\n';
+  ours[ours.length - 1] = 'Footer v2\n';
+  ours.splice(11, 1);
+  ours.splice(ours.length - 10, 0, 'ID: 123\n');
+  const theirs = [...base];
+  theirs[500] = 'EDITED MID\n';
+  const merged = merge3(base.join(''), ours.join(''), theirs.join(''));
+  assert.notEqual(merged, null);
+  assert.ok(merged!.startsWith('Header v2\n') && merged!.includes('EDITED MID\n') && merged!.endsWith('Footer v2\n'));
+});
+
+test('mergeJson merges keyed bookmark arrays recursively without colon key collisions, and mergeCanvas merges nested styleAttributes', () => {
+  const bBase = JSON.stringify({ items: [{ type: 'file', ctime: 1, path: 'Home.md' }, { type: 'group', ctime: 2, title: 'Work', items: [{ type: 'file', ctime: 3, path: 'A.md' }] }] });
+  const bOurs = JSON.stringify({ items: [{ type: 'file', ctime: 1, path: 'Home.md' }, { type: 'group', ctime: 2, title: 'Work', items: [{ type: 'file', ctime: 3, path: 'A.md' }, { type: 'file', ctime: 4, path: 'B.md' }] }, { type: 'file', ctime: 5, path: 'a:b' }] });
+  const bTheirs = JSON.stringify({ items: [{ type: 'file', ctime: 1, path: 'Home.md' }, { type: 'group', ctime: 2, title: 'Work', items: [{ type: 'file', ctime: 3, path: 'A.md' }, { type: 'file', ctime: 6, path: 'C.md' }] }, { type: 'file', ctime: 7, path: 'a', subpath: 'b' }] });
+  const bm = JSON.parse(mergeJson(bBase, bOurs, bTheirs)!) as { items: { path?: string; subpath?: string; title?: string; items?: { path: string }[] }[] };
+  assert.equal(bm.items.length, 4);
+  assert.ok(bm.items.some((x) => x.path === 'a:b') && bm.items.some((x) => x.path === 'a' && x.subpath === 'b'));
+  assert.deepEqual(bm.items[1].items!.map((x) => x.path), ['A.md', 'C.md', 'B.md']);
+
+  const cBase = obsidian([node('a', { styleAttributes: { border: 'solid' } })]);
+  const cOurs = obsidian([node('a', { styleAttributes: { border: 'dashed' } })]);
+  const cTheirs = obsidian([node('a', { styleAttributes: { border: 'solid', textAlign: 'center' } })]);
+  const cm = parse(mergeCanvas(cBase, cOurs, cTheirs));
+  assert.deepEqual(cm.nodes[0].styleAttributes, { border: 'dashed', textAlign: 'center' });
 });

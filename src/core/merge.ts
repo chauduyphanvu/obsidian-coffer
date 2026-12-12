@@ -2,6 +2,112 @@ import { ext } from './paths.ts';
 
 const MAX_D = 2000;
 
+/** Myers O(ND) LCS on sub-slices `x[x0..x1)` and `y[y0..y1)`, writing matched `y` indices into `match`. False when edit distance exceeds `MAX_D`. */
+function myersRange(x: Int32Array, x0: number, x1: number, y: Int32Array, y0: number, y1: number, match: Int32Array): boolean {
+  let pre = 0;
+  while (x0 + pre < x1 && y0 + pre < y1 && x[x0 + pre] === y[y0 + pre]) {
+    match[x0 + pre] = y0 + pre;
+    pre++;
+  }
+  let suf = 0;
+  while (suf < x1 - x0 - pre && suf < y1 - y0 - pre && x[x1 - 1 - suf] === y[y1 - 1 - suf]) {
+    match[x1 - 1 - suf] = y1 - 1 - suf;
+    suf++;
+  }
+  const bx = x0 + pre;
+  const by = y0 + pre;
+  const N = x1 - x0 - pre - suf;
+  const M = y1 - y0 - pre - suf;
+  if (N === 0 || M === 0) return true;
+
+  // Myers O(ND), keeping the frontier of every step for the walk back.
+  const max = Math.min(N + M, MAX_D);
+  const off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  outer: for (let d = 0; d <= max; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let xx = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let yy = xx - k;
+      while (xx < N && yy < M && x[bx + xx] === y[by + yy]) {
+        xx++;
+        yy++;
+      }
+      v[off + k] = xx;
+      if (xx >= N && yy >= M) {
+        found = d;
+        break outer;
+      }
+    }
+  }
+  if (found < 0) return false;
+
+  let xx = N;
+  let yy = M;
+  for (let d = found; d > 0; d--) {
+    const vv = trace[d];
+    const o = d + 1;
+    const k = xx - yy;
+    const pk = k === -d || (k !== d && vv[o + k - 1] < vv[o + k + 1]) ? k + 1 : k - 1;
+    const px = vv[o + pk];
+    const snakeStart = pk === k + 1 ? px : px + 1;
+    while (xx > snakeStart) {
+      xx--;
+      yy--;
+      match[bx + xx] = by + yy;
+    }
+    xx = px;
+    yy = px - pk;
+  }
+  while (xx > 0) {
+    xx--;
+    yy--;
+    match[bx + xx] = by + yy;
+  }
+  return true;
+}
+
+/** Longest increasing subsequence of `pairs` (sorted by `xi`) by `yi`, in O(K log K), for Patience anchor splitting. */
+function uniqueAnchors(x: Int32Array, x0: number, x1: number, y: Int32Array, y0: number, y1: number): [number, number][] {
+  const xPos = new Map<number, number>();
+  for (let i = x0; i < x1; i++) {
+    const id = x[i];
+    xPos.set(id, xPos.has(id) ? -1 : i);
+  }
+  const yPos = new Map<number, number>();
+  for (let j = y0; j < y1; j++) {
+    const id = y[j];
+    const xi = xPos.get(id);
+    if (xi === undefined || xi < 0) continue;
+    yPos.set(id, yPos.has(id) ? -1 : j);
+  }
+  const pairs: [number, number][] = [];
+  for (const [id, yi] of yPos) if (yi >= 0) pairs.push([xPos.get(id)!, yi]);
+  if (!pairs.length) return pairs;
+  pairs.sort((a, b) => a[0] - b[0]);
+
+  const tails: number[] = [];
+  const prev = new Int32Array(pairs.length).fill(-1);
+  for (let i = 0; i < pairs.length; i++) {
+    const yi = pairs[i][1];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]][1] < yi) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1];
+    tails[lo] = i;
+  }
+  const out: [number, number][] = [];
+  for (let k = tails[tails.length - 1]; k >= 0; k = prev[k]) out.push(pairs[k]);
+  out.reverse();
+  return out;
+}
+
 /** For each index of `x`, the index in `y` it is matched to in a longest common subsequence, or -1. Null when the inputs differ too much. */
 function lcsMatch(x: Int32Array, y: Int32Array): Int32Array | null {
   const n = x.length;
@@ -21,53 +127,21 @@ function lcsMatch(x: Int32Array, y: Int32Array): Int32Array | null {
   const M = m - pre - suf;
   if (N === 0 || M === 0) return match;
 
-  // Myers O(ND), keeping the frontier of every step for the walk back.
-  const max = Math.min(N + M, MAX_D);
-  const off = max + 1;
-  const v = new Int32Array(2 * max + 3);
-  const trace: Int32Array[] = [];
-  let found = -1;
-  outer: for (let d = 0; d <= max; d++) {
-    trace.push(v.slice(off - d - 1, off + d + 2));
-    for (let k = -d; k <= d; k += 2) {
-      let xx = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
-      let yy = xx - k;
-      while (xx < N && yy < M && x[pre + xx] === y[pre + yy]) {
-        xx++;
-        yy++;
-      }
-      v[off + k] = xx;
-      if (xx >= N && yy >= M) {
-        found = d;
-        break outer;
-      }
-    }
+  // Try exact Myers first whenever the length difference can fit within MAX_D; only fall back to Patience
+  // unique-token anchor splitting when Myers cannot finish within MAX_D (e.g. a 2,500-line paste alongside an edit).
+  if (Math.abs(N - M) <= MAX_D && myersRange(x, pre, n - suf, y, pre, m - suf, match)) return match;
+  match.fill(-1, pre, n - suf);
+  const anchors = uniqueAnchors(x, pre, n - suf, y, pre, m - suf);
+  if (!anchors.length) return null;
+  let cx = pre;
+  let cy = pre;
+  for (const [ax, ay] of anchors) {
+    if (!myersRange(x, cx, ax, y, cy, ay, match)) return null;
+    match[ax] = ay;
+    cx = ax + 1;
+    cy = ay + 1;
   }
-  if (found < 0) return null;
-
-  let xx = N;
-  let yy = M;
-  for (let d = found; d > 0; d--) {
-    const vv = trace[d];
-    const o = d + 1;
-    const k = xx - yy;
-    const pk = k === -d || (k !== d && vv[o + k - 1] < vv[o + k + 1]) ? k + 1 : k - 1;
-    const px = vv[o + pk];
-    const snakeStart = pk === k + 1 ? px : px + 1;
-    while (xx > snakeStart) {
-      xx--;
-      yy--;
-      match[pre + xx] = pre + yy;
-    }
-    xx = px;
-    yy = px - pk;
-  }
-  while (xx > 0) {
-    xx--;
-    yy--;
-    match[pre + xx] = pre + yy;
-  }
-  return match;
+  return myersRange(x, cx, n - suf, y, cy, m - suf, match) ? match : null;
 }
 
 function sliceEq(a: Int32Array, a0: number, a1: number, b: Int32Array, b0: number, b1: number): boolean {
@@ -91,10 +165,45 @@ export function splitLines(s: string): string[] {
   return out;
 }
 
+/** One maximal changed span from base `O[o0..o1)` to side `S[s0..s1)`. */
+interface DiffChunk {
+  o0: number;
+  o1: number;
+  s0: number;
+  s1: number;
+}
+
+function diffChunks(oLen: number, sLen: number, match: Int32Array): DiffChunk[] {
+  const out: DiffChunk[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < oLen || j < sLen) {
+    while (i < oLen && match[i] === j) {
+      i++;
+      j++;
+    }
+    const o0 = i;
+    const s0 = j;
+    while (i < oLen && match[i] < 0) i++;
+    j = i < oLen ? match[i] : sLen;
+    if (i > o0 || j > s0) out.push({ o0, o1: i, s0, s1: j });
+  }
+  return out;
+}
+
 /**
- * Three-way merge of token sequences. A base token matched on both sides is an anchor unless `weak` says so; whatever
- * lies between two anchors is one region. A region both sides changed differently goes to `inner`, and without it
- * (or when it gives up) the whole merge is null.
+ * Two line-level diff spans interfere unless they are strictly separated by an unchanged base line, OR both replace/delete
+ * non-empty disjoint base line spans (e.g. `[0, 1)` and `[1, 2)` — editing adjacent independent lines). A zero-length
+ * insertion touching an edited line's boundary (`[1, 2)` and `[2, 2)`) still interferes and goes to `inner`.
+ */
+const spansInterfere = (a0: number, a1: number, b0: number, b1: number) =>
+  !(a1 < b0 || b1 < a0 || (a0 < a1 && b0 < b1 && (a1 === b0 || b1 === a0)));
+
+/**
+ * Three-way merge of token sequences. Without `weak` (line-level merges), disjoint edits to adjacent lines merge
+ * independently while overlapping edits and insertions adjacent to an edited line go to `inner`. With `weak` (word-level
+ * merges), a base token matched on both sides is an anchor only when `!weak(token)`, so edits separated only by spaces
+ * still conflict.
  */
 function mergeTokens(
   O: string[],
@@ -112,12 +221,73 @@ function mergeTokens(
   const mb = lcsMatch(o, b);
   if (!ma || !mb) return null;
 
+  if (!weak) {
+    const ca = diffChunks(o.length, a.length, ma);
+    const cb = diffChunks(o.length, b.length, mb);
+    const out: string[] = [];
+    let io = 0;
+    let ia = 0;
+    let ib = 0;
+    let pa = 0;
+    let pb = 0;
+    while (pa < ca.length || pb < cb.length) {
+      const nextA = ca[pa];
+      const nextB = cb[pb];
+      const pickA = !nextB || (!!nextA && (nextA.o0 < nextB.o0 || (nextA.o0 === nextB.o0 && nextA.o1 <= nextB.o1)));
+      const seed = pickA ? nextA! : nextB!;
+      const g0 = seed.o0;
+      let g1 = seed.o1;
+      const d = g0 - io;
+      if (d > 0) out.push(O.slice(io, g0).join(''));
+      io = g0;
+      ia += d;
+      ib += d;
+      let lastA: DiffChunk | undefined;
+      let lastB: DiffChunk | undefined;
+      if (pickA) {
+        lastA = nextA;
+        pa++;
+      } else {
+        lastB = nextB;
+        pb++;
+      }
+      for (;;) {
+        let grew = false;
+        while (pa < ca.length && spansInterfere(g0, g1, ca[pa].o0, ca[pa].o1)) {
+          lastA = ca[pa++];
+          if (lastA.o1 > g1) g1 = lastA.o1;
+          grew = true;
+        }
+        while (pb < cb.length && spansInterfere(g0, g1, cb[pb].o0, cb[pb].o1)) {
+          lastB = cb[pb++];
+          if (lastB.o1 > g1) g1 = lastB.o1;
+          grew = true;
+        }
+        if (!grew) break;
+      }
+      const ea = lastA ? lastA.s1 + (g1 - lastA.o1) : ia + (g1 - g0);
+      const eb = lastB ? lastB.s1 + (g1 - lastB.o1) : ib + (g1 - g0);
+      if (!lastA) out.push(B.slice(ib, eb).join(''));
+      else if (!lastB || sliceEq(a, ia, ea, b, ib, eb)) out.push(A.slice(ia, ea).join(''));
+      else {
+        const both = inner?.(O.slice(g0, g1), A.slice(ia, ea), B.slice(ib, eb));
+        if (both == null) return null;
+        out.push(both);
+      }
+      io = g1;
+      ia = ea;
+      ib = eb;
+    }
+    if (io < o.length) out.push(O.slice(io).join(''));
+    return out.join('');
+  }
+
   const out: string[] = [];
   let io = 0;
   let ia = 0;
   let ib = 0;
   for (let i = 0; i <= o.length; i++) {
-    const anchor = i < o.length && ma[i] >= 0 && mb[i] >= 0 && !weak?.(O[i]);
+    const anchor = i < o.length && ma[i] >= 0 && mb[i] >= 0 && !weak(O[i]);
     if (!anchor && i < o.length) continue;
     const ea = anchor ? ma[i] : a.length;
     const eb = anchor ? mb[i] : b.length;
@@ -227,10 +397,10 @@ export interface Front {
   body: string;
 }
 
-/** The properties block at the top of a note: from a first line of exactly `---` to the next such line. */
+/** The properties block at the top of a note: from a first line of `---` (optionally after a UTF-8 BOM) to the next such line. */
 export function frontmatter(text: string): Front | undefined {
   const lines = splitLines(text);
-  if (!/^---\r?\n$/.test(lines[0])) return undefined;
+  if (!/^\uFEFF?---\r?\n$/.test(lines[0])) return undefined;
   const end = lines.findIndex((l, i) => i > 0 && /^---\r?\n?$/.test(l));
   if (end < 0) return undefined;
   return { open: lines[0], props: lines.slice(1, end).join(''), close: lines[end], body: lines.slice(end + 1).join('') };
@@ -274,26 +444,31 @@ function readsAs(text: string, items: string[]): boolean {
   return !!read && read.length === items.length && read.every((x, i) => x === items[i]);
 }
 
-/** An entry that is only a list of plain values, inline (`[a, b]`) or one `- a` line each, and how to write another in its style. */
+const QUOTED_SCALAR = /^(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\r\n]|'')*')$/;
+
+/** An entry that is only a list of plain or quoted scalar values, inline (`[a, b]`) or one `- a` line each, and how to write another in its style. Trailing blank lines are preserved. */
 function simpleList(entry: string): SimpleList | undefined {
-  const lines = splitLines(entry);
+  const all = splitLines(entry);
+  let tail = '';
+  const lines = [...all];
+  while (lines.length > 1 && /^[ \t]*\r?\n?$/.test(lines[lines.length - 1])) tail = lines.pop()! + tail;
   const head = KEY.exec(lines[0])?.[0];
   if (head === undefined) return undefined;
   const rest = lines[0].slice(head.length).replace(/\r?\n$/, '');
   const eol = /\r?\n$/.exec(lines[0])?.[0] ?? '';
-  const block = (xs: string[], first: string, indent: string) => first + xs.map((x) => `${indent}- ${x}${eol}`).join('');
+  const block = (xs: string[], first: string, indent: string) => first + xs.map((x) => `${indent}- ${x}${eol}`).join('') + tail;
   const inline = lines.length === 1 ? /^([ \t]*)\[([^[\]'"{}#:]*)\][ \t]*$/.exec(rest) : null;
   if (inline) {
     const items = inline[2].split(',').map((x) => x.trim()).filter(Boolean);
     // A comma, bracket, `#` or quote in an item changes what an inline list means.
-    return { items, render: (xs) => [`${head}${inline[1]}[${xs.join(', ')}]${eol}`, block(xs, head + eol, '  ')].find((text) => readsAs(text, xs)) };
+    return { items, render: (xs) => [`${head}${inline[1]}[${xs.join(', ')}]${eol}${tail}`, block(xs, head + eol, '  ')].find((text) => readsAs(text, xs)) };
   }
   if (rest.trim()) return undefined;
   let indent: string | undefined;
   const items: string[] = [];
   for (const line of lines.slice(1)) {
     const m = /^([ \t]*)-[ \t]+([^\s[{|>&*!%@#][^\r\n]*?)[ \t]*\r?\n$/.exec(line);
-    if (!m || /:([ \t]|$)/.test(m[2]) || (indent ??= m[1]) !== m[1]) return undefined;
+    if (!m || (!QUOTED_SCALAR.test(m[2]) && /:([ \t]|$)/.test(m[2])) || (indent ??= m[1]) !== m[1]) return undefined;
     items.push(m[2]);
   }
   return {
@@ -305,6 +480,21 @@ function simpleList(entry: string): SimpleList | undefined {
   };
 }
 
+/** A single-line null/empty or plain-scalar base entry promoted to a list on both sides (e.g. `tags: null` or `tags: work`). */
+function simpleListBase(entry: string): { items: string[] } | undefined {
+  const list = simpleList(entry);
+  if (list) return list;
+  const lines = splitLines(entry);
+  while (lines.length > 1 && /^[ \t]*\r?\n?$/.test(lines[lines.length - 1])) lines.pop();
+  if (lines.length !== 1) return undefined;
+  const head = KEY.exec(lines[0])?.[0];
+  if (head === undefined) return undefined;
+  const val = lines[0].slice(head.length).trim();
+  if (!val || val === 'null' || val === '~' || val === '""' || val === "''") return { items: [] };
+  if (/^[|>&*!%@[{]/.test(val) || /#/.test(val) || (!QUOTED_SCALAR.test(val) && /:([ \t]|$)/.test(val))) return undefined;
+  return { items: [val] };
+}
+
 /** One entry's three versions, undefined being absent: null when both sides changed it in a way that cannot be combined. */
 function mergeEntry(base: string | undefined, ours: string | undefined, theirs: string | undefined): string | undefined | null {
   if (ours === theirs || base === ours) return theirs;
@@ -313,7 +503,7 @@ function mergeEntry(base: string | undefined, ours: string | undefined, theirs: 
   if (ours === undefined || theirs === undefined) return ours ?? theirs;
   const o = simpleList(ours);
   const t = simpleList(theirs);
-  const b = base === undefined ? { items: [] as string[] } : simpleList(base);
+  const b = o && t ? (base === undefined ? { items: [] as string[] } : simpleListBase(base)) : undefined;
   if (o && t && b) {
     // Lists of plain values are sets, as in settings: keep both sides' additions and removals.
     const items = t.items.filter((x) => o.items.includes(x) || !b.items.includes(x));
@@ -339,13 +529,52 @@ function mergeProperties(base: string, ours: string, theirs: string): string | n
   return out;
 }
 
+const CONTENT_WORD = new RegExp(`[${UNSPACED}]|\\p{L}[\\p{L}\\p{N}]+`, 'gu');
+
+const DATAVIEW_KEY = /^([^\s:#\-[\]{}][^\r\n:]*?)[ \t]*::(?=[ \t\r\n]|$)/;
+
+/** Significant lowercase words (and individual CJK/Thai chars) of a line with markdown list/task/heading markers stripped. */
+function contentWords(line: string): { stripped: string; key: string; words: string[] } {
+  const trimmed = line.trim();
+  const stripped = trimmed.replace(/^(?:[-*+]|\d+\.)[ \t]+(?:\[[^\]]\][ \t]+)?|^#+[ \t]+/, '').trim();
+  const key = (KEY.exec(trimmed)?.[0] ?? DATAVIEW_KEY.exec(stripped)?.[0] ?? '').toLowerCase();
+  const lower = stripped.toLowerCase();
+  const ws = lower.match(CONTENT_WORD) ?? [];
+  return { stripped: lower, key, words: ws };
+}
+
+function linesLookRelated(aLines: string[], bLines: string[]): boolean {
+  const aInfo = aLines.map(contentWords).filter((x) => x.stripped);
+  const bInfo = bLines.map(contentWords).filter((x) => x.stripped);
+  for (const a of aInfo) {
+    const aSet = new Set(a.words);
+    for (const b of bInfo) {
+      if (a.stripped === b.stripped) return true;
+      if (a.key && a.key === b.key) return true;
+      // Non-blank lines without alphabetic/CJK words (e.g. numeric values like 72.5 vs 73.0, or single-char tasks): conflict safely.
+      if (aSet.size === 0 && b.words.length === 0) return true;
+      const bSet = new Set(b.words);
+      let shared = 0;
+      for (const w of bSet) if (aSet.has(w)) shared++;
+      const minLen = Math.min(aSet.size, bSet.size);
+      if (shared >= 2 || (minLen > 0 && shared * 2 >= minLen)) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Two versions of a note made apart, with no common version: the one that holds all of the other, in order, where a
- * line of the other may only have been carried on (a task filled in, a heading typed after). Null when neither holds
- * the other. One whole version is kept, so nothing either side wrote is lost and nothing is spliced: a task ticked on
- * one side and not on the other holds neither way.
+ * Two versions of a note made apart, with no common version (as when a daily note is created on two devices from the
+ * same template):
+ * 1. If one holds all of the other in order (a line may only have been carried on), that fuller version stands.
+ * 2. If both share a substantive template (>= 2 non-blank, non-delimiter lines, identical frontmatter when present) and
+ *    only inserted unrelated lines into separate sections (all hunks one-sided, no reordered/moved-and-edited lines),
+ *    both sides' insertions are kept.
+ * 3. If both share an identical prefix of >= 2 non-blank, non-delimiter lines and only appended clearly unrelated
+ *    entries at the very end (never a modified task/line like `[x]` vs `[ ]`), both appends are kept, theirs first.
+ * Otherwise null.
  */
-export function mergeAdded(ours: string, theirs: string): string | null {
+export function mergeAdded(ours: string, theirs: string, splice = true): string | null {
   const content = (line: string) => line.replace(/\s+$/, '');
   const holds = (big: string[], small: string[]) => {
     let i = 0;
@@ -356,12 +585,93 @@ export function mergeAdded(ours: string, theirs: string): string | null {
   const [o, t] = [splitLines(ours), splitLines(theirs)];
   if (holds(t, o)) return theirs;
   if (holds(o, t)) return ours;
+  if (!splice) return null;
+
+  // Never splice divergent frontmatter blocks without a common ancestor.
+  const fo = frontmatter(ours);
+  const ft = frontmatter(theirs);
+  if ((fo || ft) && (!fo || !ft || fo.props !== ft.props)) return null;
+
+  const regions = lineDiff(ours, theirs);
+  if (!regions) return null;
+  let sameContent = 0;
+  for (const r of regions) {
+    if (r.kind !== 'same') continue;
+    for (const l of r.lines) {
+      const tr = l.trim();
+      if (tr && tr !== '---') sameContent++;
+    }
+  }
+  if (sameContent < 2) return null;
+
+  const changes = regions.filter((r): r is ChangedLines => r.kind === 'change');
+  if (changes.every((r) => r.a.length === 0 || r.b.length === 0)) {
+    // Disjoint insertions into separate sections of the shared template; reject reordered or moved+reticked lines.
+    const aOnly = new Set<string>();
+    const bOnly = new Set<string>();
+    const aStripped = new Set<string>();
+    const bStripped = new Set<string>();
+    for (const r of changes) {
+      for (const l of r.a) {
+        if (!l.trim()) continue;
+        aOnly.add(content(l));
+        const s = contentWords(l).stripped;
+        if (s) aStripped.add(s);
+      }
+      for (const l of r.b) {
+        if (!l.trim()) continue;
+        bOnly.add(content(l));
+        const s = contentWords(l).stripped;
+        if (s) bStripped.add(s);
+      }
+    }
+    for (const l of aOnly) if (bOnly.has(l)) return null;
+    for (const s of aStripped) if (bStripped.has(s)) return null;
+    const eol = lineBreak(theirs, ours);
+    const out: string[] = [];
+    for (const r of regions) {
+      const part = r.kind === 'same' ? r.lines.join('') : (r.a.length ? r.a : r.b).join('');
+      if (out.length && part && !out[out.length - 1].endsWith('\n')) out.push(eol);
+      out.push(part);
+    }
+    return out.join('');
+  }
+
+  // Identical shared template prefix + independent tail appends at the end.
+  if (regions.length === 2 && regions[0].kind === 'same' && regions[1].kind === 'change') {
+    const tail = regions[1];
+    if (!linesLookRelated(tail.a, tail.b)) {
+      const eol = lineBreak(theirs, ours);
+      const pre = regions[0].lines.join('');
+      const tb = tail.b.join('');
+      const ta = tail.a.join('');
+      const sep1 = pre && tb && !pre.endsWith('\n') ? eol : '';
+      const sep2 = tb && ta && !tb.endsWith('\n') ? eol : '';
+      return pre + sep1 + tb + sep2 + ta;
+    }
+  }
+  return null;
+}
+
+/**
+ * Two canvases created independently with no common version: if one is empty, the other stands; if both hold cards or
+ * edges, null (cards created at the default origin would overlap).
+ */
+export function mergeAddedCanvas(ours: string, theirs: string): string | null {
+  if (ours === theirs) return ours;
+  const o = parseCanvas(ours);
+  const t = parseCanvas(theirs);
+  if (!o || !t) return null;
+  const isEmpty = (c: Canvas) => !c.nodes.length && !c.edges.length && !Object.keys(c.other).length;
+  if (isEmpty(o)) return theirs;
+  if (isEmpty(t)) return ours;
   return null;
 }
 
 /**
  * Three-way merge of a note: the properties block key by key, the text below it as `merge3`. A side with no
- * properties block merges the whole text as one, by `mergeStrict` when the other side has one.
+ * properties block still merges the body with `merge3` when the properties addition or removal does not interfere with
+ * the top of the note; otherwise falls back to `mergeStrict`.
  */
 export function mergeNote(base: string, ours: string, theirs: string): string | null {
   if (ours === theirs) return ours;
@@ -369,7 +679,28 @@ export function mergeNote(base: string, ours: string, theirs: string): string | 
   if (base === theirs) return ours;
   const o = frontmatter(ours);
   const t = frontmatter(theirs);
-  if (!o || !t) return (o || t ? mergeStrict : merge3)(base, ours, theirs);
+  if (!o || !t) {
+    if (o || t) {
+      const b = frontmatter(base);
+      const fm = (o ?? t)!;
+      const plain = o ? theirs : ours;
+      if (!b) {
+        // One side added frontmatter to a note that had none: merge the body with `merge3` when the other side did not
+        // prepend lines above the start of `base` (which would conflict with putting properties at line 1).
+        if (base && splitLines(plain)[0] === splitLines(base)[0]) {
+          const body = merge3(base, o ? fm.body : plain, o ? plain : fm.body);
+          if (body === null) return null;
+          const close = body && !fm.close.endsWith('\n') ? fm.close + (/\r?\n$/.exec(fm.open)?.[0] ?? '\n') : fm.close;
+          return fm.open + fm.props + close + body;
+        }
+      } else if (fm.props === b.props && (!b.body || splitLines(plain)[0] === splitLines(b.body)[0]) && !plain.includes(b.open + b.props + b.close)) {
+        // One side removed an unchanged properties block without prepending above it: keep the removal and merge the body with `merge3`.
+        return merge3(b.body, o ? o.body : plain, t ? t.body : plain);
+      }
+      return mergeStrict(base, ours, theirs);
+    }
+    return merge3(base, ours, theirs);
+  }
   const b = frontmatter(base) ?? { props: '', body: base };
   const props = mergeProperties(b.props, o.props, t.props);
   const body = merge3(b.body, o.body, t.body);
@@ -502,6 +833,37 @@ function equal(a: unknown, b: unknown): boolean {
   return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && equal(a[k], b[k]));
 }
 
+/** Stable identity for an object inside a JSON settings array (Obsidian bookmarks, or objects with a unique string `id`). */
+function jsonItemKey(v: unknown): string | undefined {
+  if (!isObject(v)) return undefined;
+  const id = get(v, 'id');
+  if (typeof id === 'string' && id) return `id:${id}`;
+  const type = get(v, 'type');
+  if (typeof type === 'string' && type) {
+    const path = get(v, 'path');
+    const title = get(v, 'title');
+    const query = get(v, 'query');
+    const url = get(v, 'url');
+    const subpath = get(v, 'subpath');
+    if (typeof path === 'string' || typeof title === 'string' || typeof query === 'string' || typeof url === 'string') {
+      const s = (x: unknown) => (typeof x === 'string' ? x : '');
+      return `bm:${JSON.stringify([type, s(path), s(subpath), s(title), s(query), s(url)])}`;
+    }
+  }
+  return undefined;
+}
+
+/** Maps an array of keyed objects by their unique key, or undefined when any item lacks one or keys repeat. */
+function keyedItems(xs: unknown[]): Map<string, Record<string, unknown>> | undefined {
+  const out = new Map<string, Record<string, unknown>>();
+  for (const x of xs) {
+    const k = jsonItemKey(x);
+    if (!k || out.has(k)) return undefined;
+    out.set(k, x as Record<string, unknown>);
+  }
+  return out;
+}
+
 /** `undefined` is an absent key. A value both sides changed differently goes to `theirs`. */
 function mergeValue(base: unknown, ours: unknown, theirs: unknown): unknown {
   if (equal(ours, theirs) || equal(base, ours)) return theirs;
@@ -521,6 +883,27 @@ function mergeValue(base: unknown, ours: unknown, theirs: unknown): unknown {
     const out = theirs.filter((x) => ours.includes(x) || !b.includes(x));
     for (const x of ours) if (!out.includes(x) && !b.includes(x)) out.push(x);
     return out;
+  }
+  // Keyed object arrays (Obsidian bookmarks, id-keyed plugin items): 3-way merge by key, recursing into nested items.
+  if (Array.isArray(ours) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
+    const o = keyedItems(ours);
+    const t = keyedItems(theirs);
+    const b = base === undefined ? new Map<string, Record<string, unknown>>() : keyedItems(base);
+    if (o && t && b) {
+      const out: unknown[] = [];
+      for (const k of new Set([...t.keys(), ...o.keys()])) {
+        const bv = b.get(k);
+        const ov = o.get(k);
+        const tv = t.get(k);
+        let v: unknown;
+        if (equal(ov, tv) || equal(bv, ov)) v = tv;
+        else if (equal(bv, tv)) v = ov;
+        else if (!ov || !tv) v = ov ?? tv;
+        else v = mergeValue(bv, ov, tv);
+        if (v !== undefined) out.push(v);
+      }
+      return out;
+    }
   }
   return theirs;
 }
@@ -588,6 +971,8 @@ function mergeItem(base: Item | undefined, ours: Item, theirs: Item): Item | nul
       const text = (k === 'text' ? merge3 : mergeStrict)(typeof b === 'string' ? b : '', o, t);
       if (text === null) return null;
       v = text;
+    } else if (!equal(b, o) && !equal(o, t) && isObject(o) && isObject(t)) {
+      v = mergeValue(b, o, t);
     }
     if (v !== undefined) out[k] = v;
   }

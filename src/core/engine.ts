@@ -3,9 +3,9 @@ import { WrongPassphraseError, digest } from './crypto.ts';
 import { worthCompressing } from './compress.ts';
 import { copyChunks, fragmented, placeKey, planCompaction } from './compact.ts';
 import { compileExcludes, type SyncConfig } from './config.ts';
-import { mergeAdded, mergeFor, mergeJson, mergeStrict, type merge3 } from './merge.ts';
+import { mergeAdded, mergeAddedCanvas, mergeFor, mergeJson, mergeStrict, splitLines, type merge3 } from './merge.ts';
 import { Packer, packRanges } from './packer.ts';
-import { conflictCopyName, ext, vaultKey } from './paths.ts';
+import { conflictCopyName, ext, fileName, vaultKey } from './paths.ts';
 import { nothingToDo, planChanges, type Local, type Plan } from './plan.ts';
 import {
   MemberBook, RemovedError, UnverifiedError, changeOf, deleteJoin, memberListProblem, deleteRekey, deleteSlot, isMemberId, memberSecret, newMemberId, parsePosition,
@@ -380,7 +380,7 @@ interface Prepared {
 /** Two versions of a file hold the same content, or there is neither. */
 const sameOrNone = (a: Entry | null | undefined, b: Entry | null | undefined) => (a && b ? sameContent(a, b) : !a && !b);
 
-const MAX_ROUNDS = 5;
+const MAX_ROUNDS = 8;
 /** Arrivals kept for the next sync to report, at most. */
 const MAX_ARRIVALS = 1000;
 /** Snapshots a member share's new device tries, newest first, before it reads the log from its start. */
@@ -544,6 +544,10 @@ interface Pass {
   /** What download progress counts toward: planned pulls, plus conflicts, which may download the remote side. */
   pulls: number;
   downloaded: number;
+  /** Paths removed on both sides in this pass, with their last agreed entry (potential common base for concurrent moves to the same path). */
+  bothGone: Map<string, Entry>;
+  /** No-base conflicts in this pass, by basename, so common-base recovery only fires on unique matches. */
+  noBaseByName: Map<string, number>;
 }
 
 export class SyncEngine {
@@ -1262,7 +1266,8 @@ export class SyncEngine {
     // A file left in storage that `keep` has come to want is no change anyone made: a sync told what changed looks at it too.
     if (run.hint && this.o.keep) for (const key of this.wantedKeys(st)) if (!run.hint.has(key)) run.hint.set(key, run.known.paths.get(key) ?? key);
     let v = await this.look(run, st);
-    let p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer);
+    const bothGone = new Map<string, Entry>();
+    let p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer, bothGone);
     // A small local edit (or folder move whose sizes match deleted entries) is committed without first asking
     // whether the remote moved: the commit itself fails if it did, and the next pass sorts it out.
     let optimisticBytes = 0;
@@ -1291,7 +1296,7 @@ export class SyncEngine {
       optimisticBytes <= OPTIMISTIC_BYTES && totalPushBytes <= OPTIMISTIC_MOVE_BYTES && !this.readOnly();
     if (!optimistic && (await this.fetchRemote()).size) {
       if (v.keys) v = await this.look(run, st, v);
-      p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer);
+      p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer, bothGone);
     }
     if (this.book?.removed(st.members)) throw new RemovedError();
     res.tooLarge = this.tooLarge(st, v.tooLarge);
@@ -1303,14 +1308,21 @@ export class SyncEngine {
       this.unsaved = true;
       await this.save();
     }
-    if (await this.followMoves(repo, st, v.local, v.keys, p, res)) p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer);
+    if (await this.followMoves(repo, st, v.local, v.keys, p, res)) p = planChanges(v.local, st, this.excluded, maxSize, v.tooLarge, v.keys, defer, bothGone);
 
     if (nothingToDo(p)) return false;
     if (this.o.sendOnly) this.sendAgain(p, v.local, st, run);
     this.checkDeletes(p, st, run);
     const unsent = await this.keepLocal(p, run, res);
 
-    const pass: Pass = { repo, st, local: v.local, keys: v.keys, run, res, pulls: p.pulls.length + p.conflicts.length, downloaded: 0 };
+    const noBaseByName = new Map<string, number>();
+    for (const key of p.conflicts) {
+      if (!st.synced.has(key)) {
+        const name = fileName(key);
+        noBaseByName.set(name, (noBaseByName.get(name) ?? 0) + 1);
+      }
+    }
+    const pass: Pass = { repo, st, local: v.local, keys: v.keys, run, res, pulls: p.pulls.length + p.conflicts.length, downloaded: 0, bothGone, noBaseByName };
     const moved = await this.deleteLocal(pass, p);
     // Notes first, so a long first download shows them early, then the smallest files.
     const text = (key: string) => (this.cfg.mergeExtensions.includes(ext(key)) ? 0 : 1);
@@ -1355,6 +1367,7 @@ export class SyncEngine {
     let followed = 0;
 
     // Moved in storage, edited here: what storage has under the new name is the version both last agreed on.
+    const followedHere: [string, string][] = [];
     const editedHere = new Map<string, string[]>();
     for (const l of p.pushes) {
       const s = st.synced.get(l.key);
@@ -1377,6 +1390,7 @@ export class SyncEngine {
           local.delete(from[0]);
           local.set(to, { key: to, path: to, ...stat });
           keys?.add(to);
+          followedHere.push([from[0], to]);
           followed++;
         } catch (e) {
           recordError(res, from[0], e);
@@ -1418,6 +1432,83 @@ export class SyncEngine {
           followed++;
         } catch (e) {
           recordError(res, l.key, e);
+        }
+      }
+    }
+    // Folder renamed whole in storage while this device added new files under its old path: carry those new files along.
+    // Strict guards avoid hijacking ordinary single-file filing (e.g. Inbox/a.md -> existing Finance/a.md):
+    // every gone file under `a/` must have moved to the same new non-root folder `b/`, nothing may remain in `st.remote`
+    // under `a/`, and `b/` must not have held previously synced files before this rename.
+    const newLocal = p.pushes.filter((l) => local.has(l.key) && !st.synced.has(l.key) && !st.remote.has(l.key) && l.key.includes('/'));
+    if (newLocal.length && (p.pullDeletes.length || followedHere.length)) {
+      const dirOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
+      const followedFrom = new Set(followedHere.map(([from]) => from));
+      const followedTo = new Set(followedHere.map(([, to]) => to));
+      const remoteGone = new Map<string, string[]>();
+      const allGonePaths: string[] = [];
+      for (const key of p.pullDeletes) {
+        allGonePaths.push(key);
+        const s = st.synced.get(key);
+        if (s && s.entry.size > 0) add(remoteGone, contentKey(s.entry), key);
+      }
+      for (const [, ks] of editedHere) for (const key of ks) if (!followedFrom.has(key)) allGonePaths.push(key);
+      const remoteCame = new Map<string, string[]>();
+      for (const key of p.pulls) if (!local.has(key) && !st.synced.has(key)) add(remoteCame, contentKey(st.remote.get(key)!), key);
+      const movedPairs = new Map<string, string>(followedHere);
+      for (const [ck, from] of remoteGone) {
+        const to = only(remoteCame, ck);
+        if (from.length === 1 && to) movedPairs.set(from[0], to);
+      }
+      const folderMap = new Map<string, string | null>();
+      for (const [from, to] of movedPairs) {
+        const a = dirOf(from);
+        const b = dirOf(to);
+        if (!a) continue;
+        if (!b || a === b || `${b}/`.startsWith(`${a}/`) || fileName(from) !== fileName(to)) {
+          folderMap.set(a, null);
+          continue;
+        }
+        const prev = folderMap.get(a);
+        if (prev === undefined) folderMap.set(a, b);
+        else if (prev !== b) folderMap.set(a, null);
+      }
+      // Any gone file under `a/` that was deleted or not uniquely matched to `b/` disqualifies a whole-folder rename.
+      for (const from of allGonePaths) {
+        if (movedPairs.has(from)) continue;
+        const a = dirOf(from);
+        if (a && folderMap.has(a)) folderMap.set(a, null);
+      }
+      const folders: [string, string][] = [];
+      for (const [a, b] of folderMap) {
+        if (b === null) continue;
+        const srcPrefix = `${a}/`;
+        const dstPrefix = `${b}/`;
+        let disqualified = false;
+        for (const path of st.remote.keys()) if (path.startsWith(srcPrefix)) { disqualified = true; break; }
+        if (!disqualified) {
+          for (const path of st.synced.keys()) if (path.startsWith(dstPrefix) && !followedTo.has(path)) { disqualified = true; break; }
+        }
+        if (!disqualified) folders.push([a, b]);
+      }
+      folders.sort(([a], [b]) => b.length - a.length);
+      if (folders.length) {
+        for (const l of newLocal) {
+          const hit = folders.find(([a]) => l.key.startsWith(`${a}/`));
+          if (!hit) continue;
+          const to = `${hit[1]}/${l.key.slice(hit[0].length + 1)}`;
+          if (local.has(to) || st.remote.has(to) || st.synced.has(to) || this.excluded(to)) continue;
+          try {
+            if (!unchanged(await fs.stat(l.path), l) || (await fs.stat(to))) continue;
+            const stat = fs.rename ? await fs.rename(l.path, to) : await fs.write(to, await fs.read(l.path), l.mtime);
+            if (!fs.rename) await fs.remove(l.path);
+            local.delete(l.key);
+            local.set(to, { key: to, path: to, ...stat });
+            keys?.add(to);
+            this.recheck.add(to);
+            followed++;
+          } catch (e) {
+            recordError(res, l.key, e);
+          }
         }
       }
     }
@@ -1691,6 +1782,11 @@ export class SyncEngine {
       this.unsaved = true;
       return;
     }
+    // Touched locally without changing bytes: take the remote edit directly (no spurious copy, no base download).
+    if (!this.o.sendOnly && base && hasChunks(base, ids)) {
+      await this.writeRemote(pass, key, r, await this.readVersion(r));
+      return;
+    }
     // Sent to the owner as a suggestion and unchanged since: the owner's version stands for it (`SyncOptions.suggested`).
     const sent = run.suggested?.get(key);
     if (sent && sent === (await digest(mine))) {
@@ -1707,13 +1803,18 @@ export class SyncEngine {
     // A copy in the settings folder would never be read or shown, so settings are always combined.
     const settings = key.startsWith(`${this.cfg.configDir}/`);
     const mergeable = this.cfg.conflictStrategy === 'merge' && this.cfg.mergeExtensions.includes(ext(key));
-    const merged = settings
-      ? await this.mergeSettings(key, base, mine, r)
-      : mergeable && base
-        ? await this.tryMerge(key, base, mine, r)
-        : mergeable && !run.first && ext(key) !== 'canvas'
-          ? await this.tryAdded(mine, r)
-          : null;
+    let merged: Uint8Array | null = null;
+    if (settings) merged = await this.mergeSettings(key, base, mine, r);
+    else if (mergeable && base) merged = await this.tryMerge(key, base, mine, r);
+    else if (mergeable && !run.first) {
+      if (ext(key) === 'canvas') merged = await this.tryAddedCanvas(mine, r);
+      else {
+        const moved = await this.tryMovedBaseMerge(pass, key, mine, r);
+        // Only fall back to `tryAdded` when no common base was verified (`undefined`); a verified base that
+        // conflicted (`null`) must stay a conflict copy.
+        merged = moved !== undefined ? moved : await this.tryAdded(key, mine, r);
+      }
+    }
     if (merged) {
       // Fetching the other versions took a moment; do not write over an edit made meanwhile.
       if (!unchanged(await fs.stat(l.path), l)) {
@@ -1770,13 +1871,68 @@ export class SyncEngine {
   }
 
   /**
-   * The same note made on two devices before either synced, as a daily note opened on both (`mergeAdded`). Never on a
-   * device's first sync or after accepting older storage: an old copy could hold lines deleted elsewhere since.
+   * Two canvases made on two devices before either synced: keeps the populated one when the other is empty.
    */
-  private async tryAdded(mine: Uint8Array, remote: Entry): Promise<Uint8Array | null> {
+  private async tryAddedCanvas(mine: Uint8Array, remote: Entry): Promise<Uint8Array | null> {
     try {
       const text = (data: Uint8Array) => utf8DecFatal.decode(data);
-      const merged = mergeAdded(text(mine), text(await this.readVersion(remote)));
+      const merged = mergeAddedCanvas(text(mine), text(await this.readVersion(remote)));
+      return merged === null ? null : utf8.encode(merged);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Both devices moved the same note to the same new path and edited it concurrently: recover the common base from
+   * `pass.bothGone` when a unique gone path shares the exact basename AND at least half of its non-blank, non-delimiter
+   * lines remain in both versions, then run the standard three-way merge. Returns `undefined` when no verified common
+   * base exists, `null` when a verified base conflicted, or the merged bytes.
+   */
+  private async tryMovedBaseMerge(pass: Pass, key: string, mine: Uint8Array, remote: Entry): Promise<Uint8Array | null | undefined> {
+    const name = fileName(key);
+    if (!pass.bothGone.size || pass.noBaseByName.get(name) !== 1) return undefined;
+    let candidate: Entry | undefined;
+    for (const [gonePath, entry] of pass.bothGone) {
+      if (fileName(gonePath) !== name) continue;
+      if (candidate) return undefined;
+      candidate = entry;
+    }
+    if (!candidate) return undefined;
+    try {
+      const text = (data: Uint8Array) => utf8DecFatal.decode(data);
+      const [baseBytes, remoteBytes] = await Promise.all([this.readVersion(candidate), this.readVersion(remote)]);
+      const baseText = text(baseBytes);
+      const mineText = text(mine);
+      const theirsText = text(remoteBytes);
+      const contentLines = (s: string) => new Set(splitLines(s).map((l) => l.trim()).filter((l) => l && l !== '---'));
+      const baseSet = contentLines(baseText);
+      if (baseSet.size < 2) return undefined;
+      const mineSet = contentLines(mineText);
+      const theirsSet = contentLines(theirsText);
+      let inMine = 0;
+      let inTheirs = 0;
+      for (const l of baseSet) {
+        if (mineSet.has(l)) inMine++;
+        if (theirsSet.has(l)) inTheirs++;
+      }
+      if (inMine * 2 < baseSet.size || inTheirs * 2 < baseSet.size) return undefined;
+      const merged = mergeFor(key)(baseText, mineText, theirsText);
+      return merged === null ? null : utf8.encode(merged);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The same note made on two devices before either synced, as a daily note opened on both (`mergeAdded`). Never on a
+   * device's first sync or after accepting older storage: an old copy could hold lines deleted elsewhere since.
+   * Structured `.base` YAML files only allow verbatim containment (never line splicing).
+   */
+  private async tryAdded(key: string, mine: Uint8Array, remote: Entry): Promise<Uint8Array | null> {
+    try {
+      const text = (data: Uint8Array) => utf8DecFatal.decode(data);
+      const merged = mergeAdded(text(mine), text(await this.readVersion(remote)), ext(key) !== 'base');
       return merged === null ? null : utf8.encode(merged);
     } catch {
       return null;
@@ -1918,10 +2074,20 @@ export class SyncEngine {
         }
         const { parts, ids } = await repo.split(data);
         const base = st.synced.get(f.key)?.entry;
-        if (base && st.remote.get(f.key) && hasChunks(base, ids)) {
-          st.synced.set(f.key, { entry: base, lsize: f.size, lmtime: f.mtime }); // touched, not changed
-          this.unsaved = true;
-          return;
+        if (base && hasChunks(base, ids)) {
+          if (st.remote.get(f.key)) {
+            st.synced.set(f.key, { entry: base, lsize: f.size, lmtime: f.mtime }); // touched, not changed
+            this.unsaved = true;
+            return;
+          }
+          if (!this.o.sendOnly) {
+            // Deleted remotely and only touched here (identical bytes to base): re-plan so the deletion applies cleanly.
+            st.synced.set(f.key, { entry: base, lsize: f.size, lmtime: f.mtime });
+            this.unsaved = true;
+            run.unsettled.add(f.key);
+            again = true;
+            return;
+          }
         }
         const compress = this.cfg.compression && worthCompressing(f.key, f.size);
         const chunks: ChunkRef[] = [];
@@ -2087,7 +2253,33 @@ export class SyncEngine {
       contended = true;
       const touched = await this.fetchRemote();
       this.dedup = this.reusable(st);
-      const kept = prepared.filter((p) => !touched.has(p.file.key) && this.rebase(p.entry, pendingInline));
+      // Symmetric move guard: when a deleted path was touched remotely (e.g. edited by another device), hold back any
+      // newly created file with the same content so the next pass's `followMoves()` can move the edit to the new name
+      // instead of committing a stale duplicate beside it. Also hold back new files inside folders where remote just
+      // deleted synced files, so a concurrent whole-folder rename carries them to the new folder.
+      const touchedDeletes = new Set<string>();
+      for (const path of deletes) {
+        if (!touched.has(path)) continue;
+        const was = st.synced.get(path)?.entry;
+        if (was && was.size > 0) touchedDeletes.add(contentKey(was));
+      }
+      const deletedDirs = new Set<string>();
+      for (const path of touched) {
+        if (!st.remote.has(path) && st.synced.has(path)) {
+          for (let i = path.lastIndexOf('/'); i > 0; i = path.lastIndexOf('/', i - 1)) deletedDirs.add(path.slice(0, i));
+        }
+      }
+      const underDeletedDir = (path: string) => {
+        if (!deletedDirs.size) return false;
+        for (let i = path.lastIndexOf('/'); i > 0; i = path.lastIndexOf('/', i - 1)) if (deletedDirs.has(path.slice(0, i))) return true;
+        return false;
+      };
+      const kept = prepared.filter(
+        (p) =>
+          !touched.has(p.file.key) &&
+          !(!st.synced.has(p.file.key) && (touchedDeletes.has(contentKey(p.entry)) || underDeletedDir(p.file.key))) &&
+          this.rebase(p.entry, pendingInline),
+      );
       // A move is a deletion and a new file with the same content. When the new file goes back through planning, so
       // does the old name: committed alone, the deletion would leave the content only here, and moving the file back
       // before the next sync would then make it look unchanged at a name storage deleted, and remove it.
@@ -2718,7 +2910,7 @@ export class SyncEngine {
     const settings = path.startsWith(`${this.cfg.configDir}/`);
     const json = settings && ext(path) === 'json';
     const mergeable = this.cfg.conflictStrategy === 'merge' && this.cfg.mergeExtensions.includes(ext(path));
-    if (settings ? !json && !base : !mergeable || (!base && ext(path) === 'canvas')) return null;
+    if (settings ? !json && !base : !mergeable) return null;
     const text = (data: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(data);
     try {
       const [o, t, b] = await Promise.all([
@@ -2729,7 +2921,7 @@ export class SyncEngine {
       ]);
       let merged: string | null;
       if (json) merged = mergeJson(b, o, t);
-      else if (b === undefined) merged = base ? null : mergeAdded(o, t);
+      else if (b === undefined) merged = base ? null : ext(path) === 'canvas' ? mergeAddedCanvas(o, t) : mergeAdded(o, t, ext(path) !== 'base');
       else merged = (settings && !path.startsWith(`${this.cfg.configDir}/snippets/`) ? mergeStrict : mergeFor(path))(b, o, t);
       return merged === null ? null : new TextEncoder().encode(merged);
     } catch {
