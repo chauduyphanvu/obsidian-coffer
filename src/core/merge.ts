@@ -234,7 +234,7 @@ function mergeTokens(
       const nextA = ca[pa];
       const nextB = cb[pb];
       const pickA = !nextB || (!!nextA && (nextA.o0 < nextB.o0 || (nextA.o0 === nextB.o0 && nextA.o1 <= nextB.o1)));
-      const seed = pickA ? nextA! : nextB!;
+      const seed = pickA ? nextA : nextB;
       const g0 = seed.o0;
       let g1 = seed.o1;
       const d = g0 - io;
