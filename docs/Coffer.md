@@ -20,5 +20,5 @@ Coffer is free and open source (MIT). In Obsidian, find it under **Settings → 
 - [[Command line]]: run the same sync engine on an always-on computer.
 - [[Security]]: encryption, what your storage provider sees, and known limits.
 
-> [!warning] Coffer is at version 0.12
+> [!warning] Coffer is at version 0.13
 > It passes its tests and runs every day on macOS and iOS, but keep a backup of important vaults.
