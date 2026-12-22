@@ -45,7 +45,7 @@ import {
   type Step,
 } from './restore.ts';
 import { MAX_COMPARE_BYTES } from './status.ts';
-import { FolderSuggest, button, buttonRow, message, openLink, statusLine } from './ui.ts';
+import { FolderSuggest, button, buttonRow, drawRows, message, openLink, paced, statusLine } from './ui.ts';
 
 /** Rows drawn at most in one list; typing narrows it. */
 const MAX_ROWS = 300;
@@ -80,28 +80,74 @@ function checkRow(parent: HTMLElement, checked: boolean, onChange: (checked: boo
   return label.createDiv({ cls: 'coffer-check-body' });
 }
 
-/** Items under a heading per day, each with its time of day. */
-function days<T>(parent: HTMLElement, items: T[], timeOf: (item: T) => number, each: (parent: HTMLElement, item: T, time: string) => void): void {
-  const times = timeLabels(items.map(timeOf));
-  const at = new Map(items.map((x, i) => [x, times[i]]));
-  const groups = byDay(items, timeOf, Date.now());
-  if (repeatsDay(groups)) parent.createDiv({ cls: 'coffer-hint', text: "Your devices' clocks disagree, so a day can come up more than once: the list keeps the order things were synced in." });
-  for (const d of groups) {
-    parent.createDiv({ cls: 'coffer-day', text: d.day });
-    for (const x of d.items) each(parent, x, at.get(x)!);
+/** Items under a heading per day, each with its time of day. Shown again with more items at the end, it draws only those. */
+class DayList<T> {
+  private el: HTMLElement;
+  private timeOf: (item: T) => number;
+  private each: (parent: HTMLElement, item: T, time: string) => void;
+  private atOnce?: number;
+  /** What the rows drawn say of their day and time, and the first element of each. */
+  private drawn: { label: string; first: Element }[] = [];
+  private repeats = false;
+
+  constructor(el: HTMLElement, timeOf: (item: T) => number, each: (parent: HTMLElement, item: T, time: string) => void, atOnce?: number) {
+    this.el = el;
+    this.timeOf = timeOf;
+    this.each = each;
+    this.atOnce = atOnce;
+  }
+
+  show(items: T[]): void {
+    const { el, drawn } = this;
+    const times = timeLabels(items.map(this.timeOf));
+    const groups = byDay(items, this.timeOf, Date.now());
+    const days = groups.flatMap((d) => d.items.map((_, i) => (i ? '' : d.day)));
+    const label = (i: number) => `${days[i]}\n${times[i]}`;
+    const repeats = repeatsDay(groups);
+    // More items can change what a row above them says: seconds, once another falls in the same minute.
+    let same = 0;
+    if (repeats === this.repeats) while (same < drawn.length && same < items.length && drawn[same].label === label(same)) same++;
+    const from = drawn[same]?.first;
+    while (from?.parentElement === el) el.lastElementChild!.remove();
+    drawn.length = same;
+    if (repeats !== this.repeats) {
+      this.repeats = repeats;
+      el.empty();
+      if (repeats) el.createDiv({ cls: 'coffer-hint', text: "Your devices' clocks disagree, so a day can come up more than once: the list keeps the order things were synced in." });
+    }
+    drawRows(
+      el,
+      items.length - same,
+      (n) => {
+        const i = same + n;
+        const before = el.lastElementChild;
+        if (days[i]) el.createDiv({ cls: 'coffer-day', text: days[i] });
+        this.each(el, items[i], times[i]);
+        drawn.push({ label: label(i), first: before ? before.nextElementSibling! : el.firstElementChild! });
+      },
+      this.atOnce,
+    );
   }
 }
 
+/** Comparisons drawn to the end: a screen drawn again after a tap shows the same element, whole and still scrolled to where it was. */
+const drawnDiffs = new WeakMap<DiffLine[], HTMLElement>();
+
 export function showDiff(parent: HTMLElement, lines: DiffLine[]): void {
-  const box = parent.createDiv({ cls: 'coffer-diff' });
-  for (const l of lines.slice(0, MAX_LINES)) {
-    if (l.kind === 'gap') {
-      box.createDiv({ cls: 'coffer-diff-gap', text: `⋯ ${plural(l.lines, 'line')} the same ⋯` });
-      continue;
-    }
-    const el = box.createDiv({ cls: `coffer-diff-line is-${l.kind}` });
-    el.createSpan({ cls: 'coffer-diff-mark', text: l.kind === 'added' ? '+' : l.kind === 'removed' ? '−' : '' });
-    el.createSpan({ cls: 'coffer-diff-text', text: l.text });
+  const count = Math.min(lines.length, MAX_LINES);
+  const drawn = drawnDiffs.get(lines);
+  const box = drawn ? parent.appendChild(drawn) : parent.createDiv({ cls: 'coffer-diff' });
+  if (!drawn) {
+    drawRows(box, count, (i) => {
+      const l = lines[i];
+      if (l.kind === 'gap') box.createDiv({ cls: 'coffer-diff-gap', text: `⋯ ${plural(l.lines, 'line')} the same ⋯` });
+      else {
+        const el = box.createDiv({ cls: `coffer-diff-line is-${l.kind}` });
+        el.createSpan({ cls: 'coffer-diff-mark', text: l.kind === 'added' ? '+' : l.kind === 'removed' ? '−' : '' });
+        el.createSpan({ cls: 'coffer-diff-text', text: l.text });
+      }
+      if (i === count - 1) drawnDiffs.set(lines, box);
+    });
   }
   if (lines.length > MAX_LINES) parent.createDiv({ cls: 'coffer-hint', text: `Only the first ${MAX_LINES.toLocaleString()} lines are shown. “Whole text” shows all of this version.` });
 }
@@ -184,6 +230,8 @@ export class VersionsModal extends Modal {
   private observer?: IntersectionObserver;
   private panes?: HTMLElement;
   private previewEl?: HTMLElement;
+  /** What went wrong and the buttons, below the version shown: drawn again by themselves, as the version can be long. */
+  private footEl?: HTMLElement;
   /** Where the list was scrolled when a version was picked, to return there on a phone. */
   private scrolled = 0;
   /** The change to show first, as Activity opens it: the version commit `seq` made, or for a deletion, the one before. */
@@ -279,20 +327,26 @@ export class VersionsModal extends Modal {
         jobs.get(e.target)?.();
       }
     });
-    days(list, this.versions, (v) => v.time, (el, v, time) => {
+    new DayList<Version>(list, (v) => v.time, (el, v, time) => {
       if (!v.entry) {
         row(el, time, v.signer ? `Deleted by ${this.by(v)}` : `Deleted on ${deviceLabel(v.device, me)}`).addClass('is-deleted');
         return;
       }
       const r = row(el, time, '', () => this.pick(v));
       this.rows.set(v.seq, r);
+      if (v === this.picked) this.mark(r, true);
       if (v === this.now) r.querySelector('.coffer-row-title')!.createSpan({ cls: 'coffer-tag', text: 'Now' });
       const sub = r.createDiv({ cls: 'coffer-row-sub' });
       sub.createSpan({ text: `${this.by(v)} · ${sizeLabel(v.entry.size)}` });
       const counts = sub.createSpan({ cls: 'coffer-counts' });
       jobs.set(r, () => this.count(v, counts));
       this.observer!.observe(r);
-    });
+    }).show(this.versions);
+  }
+
+  private mark(r: HTMLElement, picked: boolean): void {
+    r.toggleClass('is-selected', picked);
+    r.setAttr('aria-current', picked ? 'true' : null);
   }
 
   /** Lines added and removed since the version before, for a row that has come on screen. */
@@ -313,10 +367,7 @@ export class VersionsModal extends Modal {
       this.error = '';
       void this.loadPreview(v);
     }
-    for (const [seq, r] of this.rows) {
-      r.toggleClass('is-selected', seq === v.seq);
-      r.setAttr('aria-current', seq === v.seq ? 'true' : null);
-    }
+    for (const [seq, r] of this.rows) this.mark(r, seq === v.seq);
     this.scrolled = this.modalEl.scrollTop;
     this.panes?.addClass('is-picked');
     this.renderPreview();
@@ -395,6 +446,13 @@ export class VersionsModal extends Modal {
       p.createEl('p', { cls: 'coffer-intro', text: pv.why === 'binary' ? "This kind of file can't be shown here." : 'This version is too large to show here.' });
     }
 
+    this.footEl = p.createDiv();
+    this.renderPreviewFoot(v);
+  }
+
+  private renderPreviewFoot(v: Version): void {
+    const p = this.footEl!;
+    p.empty();
     message(p, this.error);
     p.createDiv({
       cls: 'coffer-hint',
@@ -404,14 +462,14 @@ export class VersionsModal extends Modal {
     });
     const r = buttonRow(p);
     button(r, 'Close', () => this.close());
-    button(r, this.busy ? 'Restoring…' : 'Restore this version', () => this.restore(v), 'cta').setDisabled(this.busy || pv.kind === 'same');
+    button(r, this.busy ? 'Restoring…' : 'Restore this version', () => this.restore(v), 'cta').setDisabled(this.busy || this.preview?.kind === 'same');
   }
 
   private async restore(v: Version): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     this.error = '';
-    this.renderPreview();
+    this.renderPreviewFoot(v);
     try {
       await this.plugin.restoreVersion(this.path, v);
       this.close();
@@ -501,7 +559,9 @@ export class DeletedModal extends Modal {
     const l = this.listEl!;
     l.empty();
     const me = this.plugin.settings.deviceName;
-    const shown = this.files.filter((f) => matchesQuery(f.path, this.query)).slice(0, MAX_ROWS);
+    const matches = matchesQuery(this.query);
+    const matching = this.files.filter((f) => matches(f.path));
+    const shown = matching.slice(0, MAX_ROWS);
     if (!shown.length) {
       l.createDiv({ cls: 'coffer-hint', text: 'No deleted file matches.' });
       return;
@@ -512,11 +572,11 @@ export class DeletedModal extends Modal {
         if (on) this.picked.add(f);
         else this.picked.delete(f);
       }
-      this.renderList();
+      for (const box of Array.from(list.querySelectorAll('input'))) box.checked = on;
       this.renderFoot();
     }).createDiv({ cls: 'coffer-row-title', text: shown.length === 1 ? 'Select the one shown' : `Select all ${shown.length.toLocaleString()} shown` });
     const list = l.createDiv({ cls: 'coffer-list' });
-    days(list, shown, (f) => f.time, (el, f, time) => {
+    new DayList<DeletedFile>(list, (f) => f.time, (el, f, time) => {
       const body = checkRow(el, this.picked.has(f), (on) => {
         if (on) this.picked.add(f);
         else this.picked.delete(f);
@@ -525,9 +585,8 @@ export class DeletedModal extends Modal {
       body.createDiv({ cls: 'coffer-row-title', text: fileName(f.path) });
       const folder = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
       body.createDiv({ cls: 'coffer-row-sub', text: `${folder ? `in ${folder} · ` : ''}deleted at ${time} on ${deviceLabel(f.device, me)}` });
-    });
-    const matching = this.files.filter((f) => matchesQuery(f.path, this.query)).length;
-    if (matching > shown.length) l.createDiv({ cls: 'coffer-hint', text: `Showing the newest ${shown.length.toLocaleString()} of ${matching.toLocaleString()}. Type to narrow the list.` });
+    }).show(shown);
+    if (matching.length > shown.length) l.createDiv({ cls: 'coffer-hint', text: `Showing the newest ${shown.length.toLocaleString()} of ${matching.length.toLocaleString()}. Type to narrow the list.` });
   }
 
   private renderFoot(): void {
@@ -609,6 +668,9 @@ export class RestoreEarlierModal extends Modal {
   private left = 0;
   private outcome?: RestoreOutcome;
   private closed = false;
+  private progressEl?: HTMLElement;
+  /** The list of times and what is around it, while they are shown. */
+  private choosing?: { top: HTMLElement; list: DayList<CommitSummary>; foot: HTMLElement };
 
   /** `folder` is a vault path ('' for the whole vault); a folder in a shared folder is restored from that one's history. */
   constructor(app: App, plugin: CofferPlugin, folder: string) {
@@ -669,14 +731,32 @@ export class RestoreEarlierModal extends Modal {
   private render(): void {
     if (this.closed) return;
     const c = this.contentEl;
+    if (this.step === 'choose') return this.renderChoose(c);
+    this.choosing = undefined;
     c.empty();
-    if (this.step === 'choose') this.renderChoose(c);
-    else if (this.step === 'review') this.renderReview(c);
+    if (this.step === 'review') this.renderReview(c);
     else if (this.step === 'working') this.renderWorking(c);
     else this.renderDone(c);
   }
 
-  private renderChoose(c: HTMLElement): void {
+  private renderChoose(el: HTMLElement): void {
+    const me = this.plugin.settings.deviceName;
+    if (!this.choosing) {
+      el.empty();
+      const top = el.createDiv();
+      const list = new DayList<CommitSummary>(el.createDiv({ cls: 'coffer-list' }), (m) => m.time, (parent, m, time) => {
+        row(parent, time, `${deviceLabel(m.device, me)} · ${changesLabel(m)}`, () => void this.review(m));
+      });
+      this.choosing = { top, list, foot: el.createDiv() };
+    }
+    const { top, list, foot } = this.choosing;
+    this.renderScope(top);
+    list.show(this.pages.moments);
+    this.renderChooseFoot(foot);
+  }
+
+  private renderScope(c: HTMLElement): void {
+    c.empty();
     c.createDiv({ cls: 'coffer-pick-label', text: 'What to restore' });
     const pick = c.createDiv({ cls: 'coffer-pick' });
     const option = (text: string, on: boolean, run: () => void) => {
@@ -699,12 +779,11 @@ export class RestoreEarlierModal extends Modal {
     c.createDiv({ cls: 'coffer-pick-label', text: 'Bring it back to how it was' });
     c.createDiv({ cls: 'coffer-hint', text: `Each time is when a device synced. The numbers say what that sync changed across ${this.share ? 'the shared folder' : 'the vault'}.` });
     message(c, this.gone);
-    const me = this.plugin.settings.deviceName;
+  }
+
+  private renderChooseFoot(c: HTMLElement): void {
+    c.empty();
     const { moments, loading, more } = this.pages;
-    const list = c.createDiv({ cls: 'coffer-list' });
-    days(list, moments, (m) => m.time, (el, m, time) => {
-      row(el, time, `${deviceLabel(m.device, me)} · ${changesLabel(m)}`, () => void this.review(m));
-    });
     message(c, this.error);
     if (loading) c.createDiv({ cls: 'coffer-hint', text: 'Loading…' });
     else if (!moments.length && !this.error) c.createEl('p', { cls: 'coffer-intro', text: 'Nothing has synced yet, so there is no earlier time to go back to.' });
@@ -802,7 +881,7 @@ export class RestoreEarlierModal extends Modal {
     this.step = 'working';
     this.error = this.note = '';
     this.render();
-    const unsubscribe = this.plugin.onChange(() => this.step === 'working' && this.render());
+    const unsubscribe = this.plugin.onChange(() => this.progressEl?.setText(this.plugin.progress || 'Restoring…'));
     try {
       const out = await this.plugin.restoreTo(past.files, this.folder, this.steps, this.share);
       if (out.changed) {
@@ -828,7 +907,7 @@ export class RestoreEarlierModal extends Modal {
   }
 
   private renderWorking(c: HTMLElement): void {
-    statusLine(c, this.plugin.progress || 'Restoring…', 'busy');
+    this.progressEl = statusLine(c, this.plugin.progress || 'Restoring…', 'busy');
     c.createDiv({ cls: 'coffer-sub', text: 'Keep Obsidian open until this finishes. Closing this window does not stop it.' });
   }
 
@@ -856,6 +935,8 @@ export class RestoreEarlierModal extends Modal {
 
 /** Files listed under one change at most; the rest are counted. */
 const MAX_FILES = 20;
+/** Changes drawn at once, each with up to that many files: more than fit on a screen when they have a few. */
+const CHANGES_AT_ONCE = 8;
 const KIND_LABEL = { added: 'added', changed: 'changed', deleted: 'deleted' } as const;
 
 /**
@@ -869,6 +950,8 @@ export class ActivityModal extends Modal {
   private pages: ActivityPages<Look>;
   private error = '';
   private closed = false;
+  private list!: DayList<ActivityRow>;
+  private footEl!: HTMLElement;
 
   constructor(app: App, plugin: CofferPlugin, share?: Share) {
     super(app);
@@ -883,6 +966,11 @@ export class ActivityModal extends Modal {
   onOpen(): void {
     this.modalEl.addClass('coffer-modal', 'coffer-past');
     this.setTitle(this.share ? `Activity in “${labelOf(this.share)}”` : 'Activity in this vault');
+    const c = this.contentEl;
+    const place = !this.share ? (folderShares(this.plugin.settings.shares).length ? 'this vault, without its shared folders' : 'this vault') : this.share.property ? `the notes shared in “${this.share.property}”` : 'this shared folder';
+    c.createEl('p', { cls: 'coffer-intro', text: `Changes to ${place}, newest first. Tap a file to see its versions.` });
+    this.list = new DayList<ActivityRow>(c.createDiv({ cls: 'coffer-list' }), (r) => r.time, (el, r, time) => this.row(el, r, time), CHANGES_AT_ONCE);
+    this.footEl = c.createDiv();
     void this.loadMore();
   }
 
@@ -905,15 +993,12 @@ export class ActivityModal extends Modal {
 
   private render(): void {
     if (this.closed) return;
-    const c = this.contentEl;
-    c.empty();
     const { items, look, loading, more } = this.pages;
-    const place = !this.share ? (folderShares(this.plugin.settings.shares).length ? 'this vault, without its shared folders' : 'this vault') : this.share.property ? `the notes shared in “${this.share.property}”` : 'this shared folder';
-    c.createEl('p', { cls: 'coffer-intro', text: `Changes to ${place}, newest first. Tap a file to see its versions.` });
     // Nobody signs the vault's changes: each is named by the device that made it.
     const rows = look ? activityRows(items, this.share ? this.plugin.selfIn(this.share, look.members) : { device: this.plugin.settings.deviceName, changes: [] }) : [];
-    const list = c.createDiv({ cls: 'coffer-list' });
-    days(list, rows, (r) => r.time, (el, r, time) => this.row(el, r, time));
+    this.list.show(rows);
+    const c = this.footEl;
+    c.empty();
     message(c, this.error);
     if (loading) c.createDiv({ cls: 'coffer-hint', text: 'Loading…' });
     else if (!rows.length && !this.error && !more) c.createEl('p', { cls: 'coffer-intro', text: `Nothing has changed in this ${this.share ? 'folder' : 'vault'} yet.` });
@@ -962,6 +1047,7 @@ export class UndoModal extends Modal {
   private error = '';
   private note = '';
   private outcome?: RestoreOutcome;
+  private progressEl?: HTMLElement;
   private closed = false;
 
   constructor(app: App, plugin: CofferPlugin, seq: number, share?: Share) {
@@ -1002,7 +1088,7 @@ export class UndoModal extends Modal {
     const c = this.contentEl;
     c.empty();
     if (this.step === 'working') {
-      statusLine(c, this.plugin.progress || 'Undoing…', 'busy');
+      this.progressEl = statusLine(c, this.plugin.progress || 'Undoing…', 'busy');
       c.createDiv({ cls: 'coffer-sub', text: 'Keep Obsidian open until this finishes. Closing this window does not stop it.' });
     } else if (this.step === 'done') this.renderDone(c);
     else this.renderReview(c);
@@ -1053,7 +1139,7 @@ export class UndoModal extends Modal {
     this.step = 'working';
     this.error = this.note = '';
     this.render();
-    const unsubscribe = this.plugin.onChange(() => this.step === 'working' && this.render());
+    const unsubscribe = this.plugin.onChange(() => this.progressEl?.setText(this.plugin.progress || 'Undoing…'));
     try {
       const out = await this.plugin.undoOperation(this.seq, this.steps, this.share);
       if (out.changed) {
@@ -1131,7 +1217,7 @@ export class VerifyModal extends Modal {
     this.error = '';
     this.render();
     try {
-      this.report = await this.plugin.getEngine(this.share).verify({ deep, onProgress: (p) => this.progressEl?.setText(verifyProgress(p)) });
+      this.report = await this.plugin.getEngine(this.share).verify({ deep, onProgress: paced((p) => this.progressEl?.setText(verifyProgress(p))) });
       if (!deep && this.stored === undefined) {
         const look = await this.plugin.look(this.share);
         this.stored = [...look.remote.values()].reduce((n, e) => n + e.size, 0);
@@ -1237,7 +1323,7 @@ export class RepairModal extends Modal {
     this.error = '';
     this.render(true);
     try {
-      this.report = await this.plugin.repair(this.share, this.deep, (p) => this.progressEl?.setText(verifyProgress(p)));
+      this.report = await this.plugin.repair(this.share, this.deep, paced((p) => this.progressEl?.setText(verifyProgress(p))));
     } catch (e) {
       this.error = `The repair could not finish: ${historyFailure(e)}`;
     }

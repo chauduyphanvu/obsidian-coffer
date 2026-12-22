@@ -10,7 +10,7 @@ import type { Look } from './main.ts';
 import { MomentPages, PastLinks, changesLabel, dayLabel, deviceLabel, folderTree, historyFailure, matchesQuery, momentLabel, previewVersion, sizeLabel, timeLabel } from './restore.ts';
 import { MAX_COMPARE_BYTES, asText, sameBytes } from './status.ts';
 import { showDiff, showWhole } from './timemachine.ts';
-import { button, buttonRow, message } from './ui.ts';
+import { button, buttonRow, drawRows, message } from './ui.ts';
 
 export const PAST_VIEW = 'coffer-rewind';
 
@@ -31,6 +31,13 @@ export class PastVaultView extends ItemView {
   private links = new PastLinks([]);
   private tree = folderTree([]);
   private unfolded = new Set<string>();
+  /** What is drawn of the folders: each row by its path, a folder's with a slash at its end, and the element each folder's contents are in, '' for the root. */
+  private rows = new Map<string, HTMLElement>();
+  private filled = new Map<string, HTMLElement>();
+  /** The path of a row to scroll to once it is drawn. */
+  private sought = '';
+  /** Every path of the time shown in order, once something is typed. */
+  private sorted?: string[];
   private path = '';
   private comparing = false;
   private filter = '';
@@ -164,6 +171,7 @@ export class PastVaultView extends ItemView {
       this.past = past;
       this.links = new PastLinks(past.files.keys());
       this.tree = folderTree(past.files.keys());
+      this.sorted = undefined;
     } catch (e) {
       if (asked !== this.asked) return;
       this.error = e instanceof TooOldError ? `That is too far back now: the earliest time that can be opened is ${momentLabel(e.earliest.time, Date.now())}.` : `Could not open that time: ${historyFailure(e)}`;
@@ -177,65 +185,113 @@ export class PastVaultView extends ItemView {
     else this.showNothing(this.path ? `“${fileName(this.path)}” was not in the vault at this time.` : 'Choose a file to see it as it was.');
   }
 
+  /**
+   * The files of the time shown: those found for what is typed, or the folders. Going from one time to the next, the
+   * folders keep every row that is still right, so the list stays where it is scrolled to and only what differs is drawn.
+   */
   private renderFiles(): void {
     const el = this.filesEl;
-    el.empty();
     const files = this.past?.files;
+    this.sought = '';
+    if (this.filter || !files?.size || !this.filled.size) {
+      el.empty();
+      this.rows.clear();
+      this.filled.clear();
+    }
     if (!files) return;
     if (this.filter) {
-      const found = [...files.keys()].filter((p) => matchesQuery(p, this.filter)).sort();
-      for (const path of found.slice(0, MAX_FOUND)) this.fileRow(el, path, path);
+      this.sorted ??= [...files.keys()].sort();
+      const found = this.sorted.filter(matchesQuery(this.filter));
+      const list = el.createDiv();
+      drawRows(list, Math.min(found.length, MAX_FOUND), (i) => list.appendChild(this.fileRow(found[i], found[i])));
       if (!found.length) el.createDiv({ cls: 'coffer-hint', text: 'No file of that time has this in its name.' });
       if (found.length > MAX_FOUND) el.createDiv({ cls: 'coffer-hint', text: `…and ${(found.length - MAX_FOUND).toLocaleString()} more. Type more to narrow it.` });
       return;
     }
-    this.folder(el, '');
-    if (!files.size) el.createDiv({ cls: 'coffer-hint', text: 'The vault was empty at this time.' });
-  }
-
-  /** What is directly in `dir`; a folder's own contents are drawn when it is unfolded. */
-  private folder(parent: HTMLElement, dir: string): void {
-    const d = this.tree.get(dir);
-    if (!d) return;
-    for (const sub of d.folders) {
-      const box = parent.createEl('details', { cls: 'coffer-rewind-folder' });
-      box.createEl('summary', { text: fileName(sub) });
-      const inside = box.createDiv({ cls: 'coffer-rewind-inside' });
-      const fill = () => {
-        if (box.open && !inside.hasChildNodes()) this.folder(inside, sub);
-        if (box.open) this.unfolded.add(sub);
-        else this.unfolded.delete(sub);
-      };
-      box.addEventListener('toggle', fill);
-      if (this.unfolded.has(sub)) {
-        box.open = true;
-        fill();
-      }
+    if (!files.size) {
+      el.createDiv({ cls: 'coffer-hint', text: 'The vault was empty at this time.' });
+      return;
     }
-    for (const path of d.files) this.fileRow(parent, path, fileName(path));
+    if (!this.filled.size) this.fill('', el.createDiv());
+    else for (const [dir, inside] of [...this.filled]) if (this.filled.has(dir)) this.fill(dir, inside);
   }
 
-  private fileRow(parent: HTMLElement, path: string, text: string): void {
-    const el = parent.createEl('button', { cls: 'coffer-row coffer-rewind-file', text });
+  /** Draws into `inside` what is directly in `dir`, folders first, around the rows already there. A folder's own contents are drawn when it is unfolded. */
+  private fill(dir: string, inside: HTMLElement): void {
+    const d = this.tree.get(dir)!;
+    this.filled.set(dir, inside);
+    const keys = [...d.folders.map((f) => `${f}/`), ...d.files];
+    const now = new Set(keys);
+    for (const el of Array.from(inside.children) as HTMLElement[]) if (!now.has(el.dataset.path!)) this.drop(el);
+    let next = inside.firstElementChild;
+    drawRows(inside, keys.length, (i) => {
+      const key = keys[i];
+      const row = this.rows.get(key) ?? (key.endsWith('/') ? this.folderRow(key) : this.fileRow(key, fileName(key)));
+      if (row === next) next = next.nextElementSibling;
+      else inside.insertBefore(row, next);
+      if (key !== this.sought) return;
+      this.sought = '';
+      row.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  /** Takes a row out of the list, with all that is in it when it is a folder's. */
+  private drop(el: HTMLElement): void {
+    const key = el.dataset.path!;
+    el.remove();
+    this.rows.delete(key);
+    if (!key.endsWith('/')) return;
+    for (const k of this.rows.keys()) if (k.startsWith(key)) this.rows.delete(k);
+    for (const k of this.filled.keys()) if (`${k}/`.startsWith(key)) this.filled.delete(k);
+  }
+
+  /** `key` is the folder's path with a slash at its end. */
+  private folderRow(key: string): HTMLElement {
+    const dir = key.slice(0, -1);
+    const box = createEl('details', { cls: 'coffer-rewind-folder' });
+    box.dataset.path = key;
+    box.createEl('summary', { text: fileName(dir) });
+    const inside = box.createDiv({ cls: 'coffer-rewind-inside' });
+    box.addEventListener('toggle', () => {
+      if (box.open) this.unfolded.add(dir);
+      else this.unfolded.delete(dir);
+      if (box.open && !this.filled.has(dir)) this.fill(dir, inside);
+    });
+    this.rows.set(key, box);
+    if (this.unfolded.has(dir)) {
+      box.open = true;
+      this.fill(dir, inside);
+    }
+    return box;
+  }
+
+  private fileRow(path: string, text: string): HTMLElement {
+    const el = createEl('button', { cls: 'coffer-row coffer-rewind-file', text });
     el.dataset.path = path;
     el.toggleClass('is-selected', path === this.path);
     el.addEventListener('click', () => void this.show(path));
+    this.rows.set(path, el);
+    return el;
   }
 
-  /** Unfolds the folders `path` is in and marks its row, as when a link led to it. */
-  private reveal(path: string): void {
+  /** Unfolds the folders `path` is in and marks its row, as when a link led to it. A row still to be drawn is scrolled to when it is. */
+  private reveal(path: string, before: string): void {
+    this.rows.get(before)?.removeClass('is-selected');
+    this.sought = path;
     const parts = path.split('/');
-    let folded = false;
     for (let i = 1; i < parts.length; i++) {
       const dir = parts.slice(0, i).join('/');
-      folded ||= !this.unfolded.has(dir);
       this.unfolded.add(dir);
+      const box = this.rows.get(`${dir}/`) as HTMLDetailsElement | undefined;
+      if (!box || box.open) continue;
+      box.open = true;
+      if (!this.filled.has(dir)) this.fill(dir, box.lastElementChild as HTMLElement);
     }
-    if (folded && !this.filter) this.renderFiles();
-    for (const el of Array.from(this.filesEl.querySelectorAll<HTMLElement>('.coffer-rewind-file'))) {
-      el.toggleClass('is-selected', el.dataset.path === path);
-      if (el.dataset.path === path) el.scrollIntoView({ block: 'nearest' });
-    }
+    const row = this.rows.get(path);
+    if (!row) return;
+    this.sought = '';
+    row.addClass('is-selected');
+    row.scrollIntoView({ block: 'nearest' });
   }
 
   private clearShown(): void {
@@ -262,9 +318,10 @@ export class PastVaultView extends ItemView {
     const entry = this.past?.files.get(path);
     if (!entry) return this.showNothing(`“${fileName(path)}” was not in the vault at this time.`);
     const asked = ++this.asked;
+    const before = this.path;
     this.path = path;
     this.comparing = comparing;
-    this.reveal(path);
+    this.reveal(path, before);
     this.clearShown();
     const c = this.readerEl;
     c.empty();
@@ -333,6 +390,8 @@ export class PastVaultView extends ItemView {
    * files of that time, never today's: a link opens the past note here, a picture is read from storage as it was.
    */
   private async renderNote(body: HTMLElement, path: string, text: string, asked: number): Promise<void> {
+    await this.links.ready();
+    if (asked !== this.asked) return;
     const shown = (this.shown = this.addChild(new Component()));
     const el = body.createDiv({ cls: 'markdown-rendered coffer-rewind-note' });
     // Rendered apart from any file of today, so nothing in it is resolved against the vault as it is now.

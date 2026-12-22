@@ -1,3 +1,4 @@
+import { breather } from '../core/breathe.ts';
 import { utf8 } from '../core/bytes.ts';
 import { hasControl } from '../core/text.ts';
 import type { RemoteStore } from '../core/types.ts';
@@ -110,7 +111,11 @@ export async function planDeploy(store: RemoteStore, files: ReadonlyMap<string, 
   }
 
   const hashes = new Map<string, string>();
-  for (const [key, file] of files) hashes.set(key, await sha256Hex(file.data));
+  const breathe = breather();
+  for (const [key, file] of files) {
+    hashes.set(key, await sha256Hex(file.data));
+    await breathe();
+  }
 
   const there = new Map(Object.entries(before?.files ?? {}));
   const added: string[] = [];

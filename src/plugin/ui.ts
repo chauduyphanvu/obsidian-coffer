@@ -37,6 +37,64 @@ export interface FieldOptions {
   multiline?: boolean;
 }
 
+/** Rows drawn at once in a long list: more than fit on a screen. */
+const AT_ONCE = 60;
+/** How long the rest of a list may hold up each frame, and how many rows it draws between looks at the clock. */
+const TURN_MS = 8;
+const STEP = 20;
+/** Which drawing of a list is the newest; an earlier one still under way stops. */
+const drawing = new WeakMap<HTMLElement, object>();
+
+/**
+ * Draws the `count` rows of `list` with `draw`, in order: a screenful now, the rest a few in each frame, so that a list
+ * of thousands does not freeze the app. It ends when `list` leaves the screen or is drawn anew.
+ */
+export function drawRows(list: HTMLElement, count: number, draw: (i: number) => void, atOnce = AT_ONCE): void {
+  const mine = {};
+  drawing.set(list, mine);
+  let i = 0;
+  while (i < count && i < atOnce) draw(i++);
+  const more = () => {
+    if (drawing.get(list) !== mine || !list.isConnected) return;
+    const until = performance.now() + TURN_MS;
+    do {
+      for (const end = Math.min(count, i + STEP); i < end; ) draw(i++);
+      // Laying rows out takes far longer than making them: asking for the height does it now, so that it counts.
+      void list.offsetHeight;
+    } while (i < count && performance.now() < until);
+    if (i < count) list.win.requestAnimationFrame(more);
+  };
+  if (i < count) list.win.requestAnimationFrame(more);
+}
+
+/** How often a line that counts something up is worth writing again. */
+const PACE_MS = 100;
+
+/** `say` for progress that comes faster than anyone reads: called at once, then every so often with the newest value. `stop` drops one still waiting. */
+export function paced<T>(say: (value: T) => void): ((value: T) => void) & { stop: () => void } {
+  let timer = 0;
+  let last = -Infinity;
+  let value: T;
+  const now = () => {
+    window.clearTimeout(timer);
+    timer = 0;
+    last = performance.now();
+    say(value);
+  };
+  const tell = (v: T) => {
+    value = v;
+    const wait = last + PACE_MS - performance.now();
+    if (wait <= 0) now();
+    else timer ||= window.setTimeout(now, wait);
+  };
+  return Object.assign(tell, {
+    stop: () => {
+      window.clearTimeout(timer);
+      timer = 0;
+    },
+  });
+}
+
 /** A label above a full-width input. Keys and addresses must not be auto-corrected or capitalized. */
 export function field(parent: HTMLElement, label: string, opts: FieldOptions, onInput: (value: string) => void): HTMLInputElement | HTMLTextAreaElement {
   const wrap = parent.createDiv({ cls: 'coffer-field' });

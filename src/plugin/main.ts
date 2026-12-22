@@ -134,6 +134,7 @@ import {
 } from './status.ts';
 import { PAST_VIEW, PastVaultView } from './pastvault.ts';
 import { ActivityModal, DeletedModal, RepairModal, RestoreEarlierModal, VerifyModal, VersionsModal } from './timemachine.ts';
+import { paced } from './ui.ts';
 import { ProblemsModal, SettingsTab } from './views.ts';
 
 type SecretKey = 'accessKeySecret' | 'secretKeySecret' | 'passphraseSecret' | 'webdavPasswordSecret';
@@ -265,10 +266,11 @@ export default class CofferPlugin extends Plugin {
   private changedWhileRunning = false;
   private statusEl?: HTMLElement;
   private ribbonEl?: HTMLElement;
+  private ribbonIcon = 'refresh-cw';
   /** Problems already announced, so a sync that finds the same ones stays quiet. */
   private alerted = new Set<string>();
   private alertNotice?: { notice: Notice; ids: string[] };
-  private listeners = new Set<() => void>();
+  private listeners = new Set<(lineOnly: boolean) => void>();
   private timer?: number;
   private pollTimer?: number;
   private pollDue = 0;
@@ -350,7 +352,7 @@ export default class CofferPlugin extends Plugin {
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass('coffer-status', 'mod-clickable');
     this.statusEl.onClickEvent(() => this.openStatus());
-    this.ribbonEl = this.addRibbonIcon('refresh-cw', 'Sync now', () => (this.problems().length ? this.openStatus() : void this.sync(true)));
+    this.ribbonEl = this.addRibbonIcon(this.ribbonIcon, 'Sync now', () => (this.problems().length ? this.openStatus() : void this.sync(true)));
     this.registerView(PAST_VIEW, (leaf) => new PastVaultView(leaf, this));
     this.registerObsidianProtocolHandler('coffer', (params) => {
       if (params.setup) new SetupModal(this.app, this, 'join', params.setup).open();
@@ -806,8 +808,12 @@ export default class CofferPlugin extends Plugin {
     return t;
   }
 
-  /** Called whenever the status, progress or problem list changes; returns an unsubscribe function. */
-  onChange(listener: () => void): () => void {
+  /**
+   * Called whenever the status, progress or problem list changes; returns an unsubscribe function. `lineOnly` says that
+   * nothing but the text of `statusLine` did, as it does many times a second in a long sync: a screen then keeps its
+   * buttons, which may be under a finger.
+   */
+  onChange(listener: (lineOnly: boolean) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -816,18 +822,23 @@ export default class CofferPlugin extends Plugin {
   private showProgress(place: RunPlace, text: string, total: number): void {
     if (!this.running) return;
     this.run.say(place, text);
-    this.showRun();
+    this.showCount(total);
+  }
+
+  /** Shows how far the run is, a few times a second however fast it goes. `total` is how many files it has. */
+  private showCount = paced((total: number) => {
+    this.showRun(true);
     // Phones have no status bar; a long first sync should not look like nothing is happening.
     // A screen that shows progress itself (setup, settings) is listening and makes this unnecessary.
     if (!Platform.isMobile || total < 50 || this.listeners.size) return;
     if (this.progressNotice) this.progressNotice.setMessage(`Sync: ${this.progress}`);
     else this.progressNotice = new Notice(`Sync: ${this.progress}`, 0);
-  }
+  });
 
   /** Shows the run as it stands: its one line, and each place's state. */
-  private showRun(): void {
+  private showRun(lineOnly = false): void {
     this.progress = this.run.line();
-    this.updateStatus();
+    this.updateStatus(lineOnly);
   }
 
   /** Conflict copies of the vault, or of a shared folder, as vault paths. */
@@ -891,7 +902,7 @@ export default class CofferPlugin extends Plugin {
     return shareLine(this.problemsOf(share), t.standing, share.lastSuccess, t.failure?.id === 'offline');
   }
 
-  private updateStatus(): void {
+  private updateStatus(lineOnly = false): void {
     const { text, tone } = this.statusLine();
     if (this.statusEl) {
       const on = this.settings.branchName && this.configured() ? ` · on “${this.settings.branchName}”` : '';
@@ -900,11 +911,12 @@ export default class CofferPlugin extends Plugin {
       this.statusEl.toggleClass('is-warning', tone === 'warning');
     }
     if (this.ribbonEl) {
-      setIcon(this.ribbonEl, tone === 'critical' || tone === 'warning' ? 'alert-triangle' : 'refresh-cw');
+      const icon = tone === 'critical' || tone === 'warning' ? 'alert-triangle' : 'refresh-cw';
+      if (icon !== this.ribbonIcon) setIcon(this.ribbonEl, (this.ribbonIcon = icon));
       this.ribbonEl.setAttribute('aria-label', tone === 'critical' || tone === 'warning' ? `Sync: ${text}` : 'Sync now');
       this.ribbonEl.toggleClass('coffer-alert', tone === 'critical');
     }
-    for (const l of this.listeners) l();
+    for (const l of this.listeners) l(lineOnly);
   }
 
   fragment(title: string, detail: string): DocumentFragment {
@@ -1128,6 +1140,7 @@ export default class CofferPlugin extends Plugin {
 
   private release(): void {
     this.running = false;
+    this.showCount.stop();
     this.progress = '';
     this.run.clear();
     this.updateStatus();
@@ -2295,7 +2308,7 @@ export default class CofferPlugin extends Plugin {
 
   private say(progress: string): void {
     this.progress = progress;
-    this.updateStatus();
+    this.updateStatus(true);
   }
 
   /**

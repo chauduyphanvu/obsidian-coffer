@@ -1,4 +1,5 @@
 // What a restore does, and how the past reads to a person. No Obsidian import, so it runs under plain Node tests.
+import { breather } from '../core/breathe.ts';
 import { pool } from '../core/bytes.ts';
 import { compileExcludes, type SyncConfig } from '../core/config.ts';
 import { deleteLimit, type GcCounts, type RepairReport, type SyncEngine } from '../core/engine.ts';
@@ -111,23 +112,44 @@ export function placeRestored(paths: string[], taken: Set<string>): Map<string, 
 /**
  * Where the links of a past note lead, among the files of that time. As Obsidian resolves them: a path from the
  * vault's root or from the note's folder, with or without `.md`, or failing that a file of that name anywhere, the
- * one beside the note first and then the one nearest the root. Letter case is ignored.
+ * one beside the note first and then the one nearest the root. Letter case is ignored. The paths are gone through only
+ * once a note is shown, as at most times looked at none is.
  */
 export class PastLinks {
+  /** Those not gone through yet. */
+  private paths: Iterable<string>;
   private byPath = new Map<string, string>();
   private byName = new Map<string, string[]>();
 
   constructor(paths: Iterable<string>) {
-    for (const path of paths) {
-      const low = vaultKey(path).toLowerCase();
-      this.byPath.set(low, path);
-      const name = low.slice(low.lastIndexOf('/') + 1);
-      for (const n of name.endsWith('.md') ? [name, name.slice(0, -3)] : [name]) this.byName.set(n, [...(this.byName.get(n) ?? []), path]);
+    this.paths = (function* () {
+      yield* paths;
+    })();
+  }
+
+  /** Goes through the paths with breaks for the app. Without it the first `resolve` does so in one go, a frame or two in a large vault. */
+  async ready(): Promise<void> {
+    const breathe = breather();
+    for (const path of this.paths) {
+      this.add(path);
+      await breathe();
+    }
+  }
+
+  private add(path: string): void {
+    const low = vaultKey(path).toLowerCase();
+    this.byPath.set(low, path);
+    const name = low.slice(low.lastIndexOf('/') + 1);
+    for (const n of name.endsWith('.md') ? [name, name.slice(0, -3)] : [name]) {
+      const same = this.byName.get(n);
+      if (same) same.push(path);
+      else this.byName.set(n, [path]);
     }
   }
 
   /** `link` as a link's target is written, with any `#heading` or `|alias`; `from` is the note it is in. */
   resolve(link: string, from: string): string | undefined {
+    for (const path of this.paths) this.add(path);
     const target = vaultKey(link.split('|')[0].split('#')[0].trim()).replace(/^\/+/, '').toLowerCase();
     if (!target) return this.byPath.get(vaultKey(from).toLowerCase());
     const dir = from.includes('/') ? `${vaultKey(from).slice(0, from.lastIndexOf('/')).toLowerCase()}/` : '';
@@ -142,22 +164,34 @@ export class PastLinks {
   }
 }
 
-/** The folders and files directly inside each folder of `paths` ('' for the root), each list sorted by name. */
-export function folderTree(paths: Iterable<string>): Map<string, { folders: string[]; files: string[] }> {
-  const tree = new Map<string, { folders: Set<string>; files: string[] }>();
+/** `localeCompare` with these options sets them up anew for every pair, which takes most of the time of sorting a vault. */
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+export interface FolderTree {
+  get(dir: string): { folders: string[]; files: string[] } | undefined;
+}
+
+/** The folders and files directly inside each folder of `paths` ('' for the root), each list sorted by name once it is asked for. */
+export function folderTree(paths: Iterable<string>): FolderTree {
+  const tree = new Map<string, { folders: string[]; files: string[] }>();
+  const above = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
   const at = (dir: string) => {
     let d = tree.get(dir);
-    if (!d) tree.set(dir, (d = { folders: new Set(), files: [] }));
+    if (d) return d;
+    tree.set(dir, (d = { folders: [], files: [] }));
+    if (dir) at(above(dir)).folders.push(dir);
     return d;
   };
   at('');
-  for (const path of paths) {
-    const parts = path.split('/');
-    for (let i = 1; i < parts.length; i++) at(parts.slice(0, i - 1).join('/')).folders.add(parts.slice(0, i).join('/'));
-    at(parts.slice(0, -1).join('/')).files.push(path);
-  }
-  const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
-  return new Map([...tree].map(([dir, d]) => [dir, { folders: [...d.folders].sort(byName), files: d.files.sort(byName) }]));
+  for (const path of paths) at(above(path)).files.push(path);
+  const sorted = new Map<string, { folders: string[]; files: string[] }>();
+  return {
+    get: (dir) => {
+      const d = tree.get(dir);
+      if (d && !sorted.has(dir)) sorted.set(dir, { folders: d.folders.sort(names.compare), files: d.files.sort(names.compare) });
+      return sorted.get(dir);
+    },
+  };
 }
 
 export interface Failed {
@@ -324,15 +358,23 @@ export function dayLabel(time: number, now: number): string {
   return d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', ...(year && { year: 'numeric' }) });
 }
 
-export const timeLabel = (time: number, seconds = false) =>
-  new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(seconds && { second: '2-digit' }) });
+const CLOCK = { hour: '2-digit', minute: '2-digit' } as const;
 
-/** Times of day for a list, with seconds only where two of them fall in the same minute. */
+export const timeLabel = (time: number, seconds = false) => new Date(time).toLocaleTimeString([], { ...CLOCK, ...(seconds && { second: '2-digit' }) });
+
+/** Times of day for a list, each as `timeLabel` gives it, with seconds only where two of them fall in the same minute. */
 export function timeLabels(times: number[]): string[] {
   const minute = (t: number) => Math.floor(t / 60_000);
   const seen = new Map<number, number>();
   for (const t of times) seen.set(minute(t), (seen.get(minute(t)) ?? 0) + 1);
-  return times.map((t) => timeLabel(t, seen.get(minute(t))! > 1));
+  // Made once for the list, as making one takes longer than using it. Not kept: the device may move to another time zone.
+  const plain = new Intl.DateTimeFormat([], CLOCK);
+  const exact = new Intl.DateTimeFormat([], { ...CLOCK, second: '2-digit' });
+  return times.map((t) => {
+    const seconds = seen.get(minute(t))! > 1;
+    // A formatter refuses a time that is no date, which `timeLabel` names.
+    return Number.isNaN(new Date(t).getTime()) ? timeLabel(t, seconds) : (seconds ? exact : plain).format(t);
+  });
 }
 
 /** A moment inside a sentence: "today at 14:32", "on Monday 9 November at 14:32". */
@@ -347,7 +389,15 @@ export function momentLabel(time: number, now: number): string {
  */
 export function byDay<T>(items: T[], timeOf: (item: T) => number, now: number): { day: string; items: T[] }[] {
   const out: { day: string; items: T[] }[] = [];
+  let start: number | undefined;
   for (const item of items) {
+    // Naming a day is slow, and most items are of the same one as the item before.
+    const starts = startOfDay(timeOf(item));
+    if (starts === start) {
+      out.at(-1)!.items.push(item);
+      continue;
+    }
+    start = starts;
     const day = dayLabel(timeOf(item), now);
     if (out.at(-1)?.day === day) out.at(-1)!.items.push(item);
     else out.push({ day, items: [item] });
@@ -430,9 +480,12 @@ export function sizeLabel(bytes: number): string {
 }
 
 /** Every word typed appears somewhere in the path, its name or its folders, in any case. */
-export function matchesQuery(path: string, query: string): boolean {
-  const p = vaultKey(path).toLowerCase();
-  return vaultKey(query).toLowerCase().split(/\s+/).every((w) => p.includes(w));
+export function matchesQuery(query: string): (path: string) => boolean {
+  const words = vaultKey(query).toLowerCase().split(/\s+/);
+  return (path) => {
+    const p = vaultKey(path).toLowerCase();
+    return words.every((w) => p.includes(w));
+  };
 }
 
 const TEXT = new Set(['md', 'markdown', 'txt', 'canvas', 'base', 'json', 'css', 'js', 'ts', 'csv', 'tsv', 'html', 'htm', 'xml', 'svg', 'yaml', 'yml', 'tex', 'org', 'rst', 'toml', 'ini', 'log']);

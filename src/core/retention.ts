@@ -1,3 +1,4 @@
+import { breather } from './breathe.ts';
 import { pool } from './bytes.ts';
 import type { SyncConfig } from './config.ts';
 import { BRANCH_PREFIX, CLOSED_KEPT, lineOf, listBranches, tipOf } from './lines.ts';
@@ -95,6 +96,8 @@ export class Thinning {
 export class Reads {
   readonly repo: Repo;
   readonly cfg: SyncConfig;
+  /** Going through years of commits takes long enough to freeze a phone: the walks below pause for the app as they go. */
+  readonly breathe = breather();
   private commits = new Map<number, Promise<Commit | null>>();
   private digests = new Map<number, Promise<Commit[] | null>>();
   private snaps = new Map<number, Promise<Map<string, Entry> | null>>();
@@ -223,6 +226,7 @@ export class Backward {
   async next(): Promise<Commit | undefined> {
     const c = await this.peek();
     this.buf.pop();
+    await this.reads.breathe();
     return c;
   }
 
@@ -278,6 +282,7 @@ export class Forward {
 
   async next(): Promise<Commit | undefined> {
     if (!this.buf.length && this.lo <= this.last) await this.fill();
+    await this.reads.breathe();
     return this.buf.shift();
   }
 
@@ -403,8 +408,10 @@ export async function keptVersions(
       if (entry) table.set(path, { entry, since: c.seq });
       else table.delete(path);
     }
+    await reads.breathe();
   }
   for (const [path, { entry }] of table) keep(path, entry);
+  await reads.breathe();
   for (const [path, e] of st.remote) keep(path, e);
   return { floor, pruned, snaps, base };
 }

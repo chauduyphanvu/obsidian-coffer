@@ -4,6 +4,7 @@
 // it, and a link leads only to what is on the site. Links are resolved by one fixed rule over every file of the vault,
 // so a link meant for a private note finds that note and shows as text. The same vault always gives the same bytes.
 // No Obsidian import, so the plugin and the command line build the same site.
+import { breather } from '../core/breathe.ts';
 import { KEY, entries, frontmatter, splitLines } from '../core/merge.ts';
 import { conflictOriginal, ext, fileName, vaultKey } from '../core/paths.ts';
 import { hasControl } from '../core/text.ts';
@@ -107,7 +108,13 @@ const kindOf = (key: string) => (isAttachment(key) ? KINDS.get(ext(key)) : undef
 
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 /** Ignoring letter case first, for lists a person reads; then exactly, so the order never depends on where it runs. */
-const byName = (a: string, b: string) => byText(a.toLowerCase(), b.toLowerCase()) || byText(a, b);
+export const byName = (a: string, b: string) => byText(a.toLowerCase(), b.toLowerCase()) || byText(a, b);
+/** `items` sorted as `byName` sorts their names, those of one name by `tie`. Each name is put in lower case once: for every pair compared, that took most of the time of sorting a whole vault's. */
+export const sortNamed = <T>(items: T[], name: (item: T) => string, tie: (a: T, b: T) => number = () => 0): T[] =>
+  items
+    .map((item) => ({ item, name: name(item), low: name(item).toLowerCase() }))
+    .sort((a, b) => byText(a.low, b.low) || byText(a.name, b.name) || tie(a.item, b.item))
+    .map(({ item }) => item);
 /** As `byName`, but a run of digits counts by the number it is: "Note 2" before "Note 10". */
 function byNumbers(a: string, b: string): number {
   const runs = (s: string) => s.toLowerCase().match(/\d+|\D+/g) ?? [];
@@ -396,8 +403,7 @@ function navHtml(pages: Page[]): string {
   }
   const list = (f: Folder): string => {
     const folders = [...f.folders].sort(([a], [b]) => byName(a, b)).map(([name, sub]) => `<li><span class="folder">${escapeHtml(name)}</span>\n${list(sub)}\n</li>`);
-    const pages = f.pages
-      .sort((a, b) => byName(a.title!, b.title!) || byText(a.key, b.key))
+    const pages = sortNamed(f.pages, (p) => p.title!, (a, b) => byText(a.key, b.key))
       .map((p) => `<li><a href="${escapeHtml(relativeHref(INDEX, p.site))}">${escapeHtml(p.title!)}</a></li>`);
     return `<ul>\n${[...folders, ...pages].join('\n')}\n</ul>`;
   };
@@ -418,18 +424,22 @@ function linkedFromHtml(page: Page, from: Page[]): string {
  * that can not be read is treated as one that does not say publish, or as missing.
  */
 export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Site> {
+  const breathe = breather();
   const siteTitle = oneLine(o.title) || 'Notes';
   const listed = [...new Set(await vault.list())].map((path) => ({ path, key: vaultKey(path) })).sort((a, b) => byText(a.key, b.key) || byText(a.path, b.path));
+  await breathe();
   // Two paths can be one key (the same name listed in NFC and NFD): the first stands for it, the other is never read for the site.
   const pathOf = new Map<string, string>();
   for (const f of listed) if (!pathOf.has(f.key)) pathOf.set(f.key, f.path);
   const index = linkIndex(pathOf.keys());
+  await breathe();
 
   // A note in a dot folder (`.trash/`) is never a page, and not read: listing each as left out would only be noise.
   const notes = listed.filter((f) => isNote(f.key) && !dotted(f.key));
   const texts = await inParallel(notes, READS, async (f) => {
     try {
       const text = decoder.decode(await vault.read(f.path));
+      await breathe();
       return (o.whole ? publishedInWhole(text) : publishes(text)) ? text : undefined;
     } catch {
       return undefined;
@@ -444,17 +454,21 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     if (isNote(key)) outNotes.add(key);
   };
   const candidates: Page[] = [];
-  notes.forEach((f, i) => {
+  for (const [i, f] of notes.entries()) {
+    await breathe();
     const text = texts[i];
-    if (text === undefined) return;
+    if (text === undefined) continue;
     const why = pathWhy(f.key, o.excluded) ?? (f.path === pathOf.get(f.key) ? undefined : 'clash');
     // In a website of the whole vault, a note kept out by a setting or as a conflict copy is only worth a word when it asks to be on it.
-    if (why) return o.whole && (why === 'excluded' || why === 'conflict') && !publishes(text) ? undefined : leave(f.path, f.key, why);
+    if (why) {
+      if (!o.whole || (why !== 'excluded' && why !== 'conflict') || publishes(text)) leave(f.path, f.key, why);
+      continue;
+    }
     const named = propertyValues(text, 'title');
     const bare = text.startsWith(BOM) ? text.slice(1) : text;
     const body = frontmatter(bare)?.body ?? bare;
     candidates.push({ path: f.path, key: f.key, site: '', body, named: named?.length === 1 && oneLine(named[0]) ? oneLine(named[0]) : undefined });
-  });
+  }
 
   const wanted = vaultKey(o.home.trim());
   const chosen = wanted ? (candidates.find((p) => p.key === wanted) ?? candidates.find((p) => p.key === `${wanted}.md`)) : undefined;
@@ -480,6 +494,7 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     pages.set(p.key, p);
   }
   const order = [...pages.values()].sort((a, b) => byText(a.key, b.key));
+  await breathe();
 
   /** Files a page showed that are not on the site after all: read and found missing, or another file's name in other letter case. */
   const dropped = new Map<string, 'missing' | 'clash'>();
@@ -535,7 +550,10 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     page.found = found;
     page.article = `<article>\n${r.startsWithH1 ? '' : `<h1 class="title">${escapeHtml(page.title)}</h1>\n`}${r.html}\n</article>`;
   };
-  for (const p of order) render(p);
+  for (const p of order) {
+    render(p);
+    await breathe();
+  }
 
   // Files join only through what the pages showed, never by reading the notes' text: what a comment names stays out.
   const shown = [...new Set(order.flatMap((p) => [...p.found!.shows]))].sort(byText);
@@ -560,7 +578,13 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     if (!data[i]) dropped.set(key, 'missing');
   });
   // Rendering again only takes away: a page that showed a dropped file now shows it as missing or not at all.
-  if (dropped.size) for (const p of order) if ([...p.found!.shows].some((k) => dropped.has(k))) render(p);
+  if (dropped.size) {
+    for (const p of order) {
+      if (![...p.found!.shows].some((k) => dropped.has(k))) continue;
+      render(p);
+      await breathe();
+    }
+  }
 
   // What links to a page is taken from what the pages showed, as files are: a link in a comment counts for nothing. The
   // front page lists every page already, so it gets no list of its own, but it is on the list of each page it links to.
@@ -574,12 +598,14 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     }
   }
 
+  await breathe();
   const files = new Map<string, SiteFile>();
   const html = (s: string): SiteFile => ({ data: encoder.encode(s), type: HTML_TYPE });
   for (const p of order) {
     if (p === home) continue;
     const from = linkedFrom.get(p);
     files.set(p.site, html(documentHtml(p.site, `${p.title} – ${siteTitle}`, siteTitle, from ? `${p.article!}\n${linkedFromHtml(p, from)}` : p.article!)));
+    await breathe();
   }
   const others = order.filter((p) => p !== home);
   const front = [
@@ -587,6 +613,7 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
     ...(others.length ? [navHtml(others)] : home ? [] : ['<p class="empty">Nothing has been published here yet.</p>']),
   ];
   files.set(INDEX, html(documentHtml(INDEX, siteTitle, siteTitle, front.join('\n'))));
+  await breathe();
   files.set(STYLE, { data: encoder.encode(THEME), type: CSS_TYPE });
   const attachments: SiteReport['attachments'] = [];
   joining.forEach((key, i) => {

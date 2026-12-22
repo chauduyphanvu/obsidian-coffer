@@ -4,7 +4,7 @@ import { plural } from '../core/text.ts';
 import type { RemoteStore } from '../core/types.ts';
 import { sizeLabel } from '../plugin/restore.ts';
 import { deploy, planDeploy, type DeployOptions, type Planned } from './deploy.ts';
-import { buildSite, type LeftOutWhy, type Site, type SiteOptions, type VaultReader } from './site.ts';
+import { buildSite, byName, sortNamed, type LeftOutWhy, type Site, type SiteOptions, type VaultReader } from './site.ts';
 
 /** A built site and what publishing it would change at its location. */
 export interface Prepared {
@@ -32,11 +32,7 @@ export interface Changes {
   nothing: boolean;
 }
 
-const byName = (a: string, b: string) => {
-  const x = a.toLowerCase();
-  const y = b.toLowerCase();
-  return x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0;
-};
+const byTitle = (pages: { title: string; key: string }[]) => sortNamed(pages, (p) => p.title, (a, b) => byName(a.key, b.key));
 
 /** What publishing `p` would change: a page by its title ("Front page" for `index.html`), a removed page by its address without `.html`, other files by their path ("Page style" for `site.css`). */
 export function changesOf(p: Prepared): Changes {
@@ -50,13 +46,10 @@ export function changesOf(p: Prepared): Changes {
     return titles.get(key) ?? paths.get(key) ?? (key.endsWith('.html') ? key.slice(0, -5) : key);
   };
   const isPage = (key: string) => key.endsWith('.html');
-  const names = (keys: string[], page: boolean) => keys.filter((k) => isPage(k) === page).map(name).sort(byName);
+  const names = (keys: string[], page: boolean) => sortNamed(keys.filter((k) => isPage(k) === page).map(name), (n) => n);
   return {
     newPages: names(added, true),
-    newPageKeys: added
-      .filter((k) => isPage(k) && k !== 'index.html')
-      .map((key) => ({ title: name(key), key }))
-      .sort((a, b) => byName(a.title, b.title) || byName(a.key, b.key)),
+    newPageKeys: byTitle(added.filter((k) => isPage(k) && k !== 'index.html').map((key) => ({ title: name(key), key }))),
     changedPages: names(changed, true),
     removedPages: names(removed, true),
     newFiles: names(added, false),
@@ -75,10 +68,9 @@ const WHY: Record<LeftOutWhy, string> = {
 };
 
 /** The preview as plain lines of text, for the command line and for a screen: counts first, then names, then what was left out and why. */
-export function summaryLines(p: Prepared): string[] {
+export function summaryLines(p: Prepared, c = changesOf(p)): string[] {
   const { report } = p.site;
   const { plan } = p.planned;
-  const c = changesOf(p);
   // Counted as the changes below count them: the front page is a page, the style sheet a file.
   const keys = [...p.site.files.keys()];
   const pageCount = keys.filter((k) => k.endsWith('.html')).length;
@@ -97,8 +89,7 @@ export function summaryLines(p: Prepared): string[] {
     lines.push(`${counts.filter(([n]) => n).map(([n, what]) => plural(n, what)).join(', ')}.${upload ? ` ${sizeLabel(plan.bytes)} to upload.` : ''}`);
   }
   // A new page's address is named when it says more than the title does: a folder, or a file name other than the title.
-  const added = [...(p.planned.plan.added.includes('index.html') ? [{ title: 'Front page', key: 'index.html' }] : []), ...c.newPageKeys];
-  added.sort((a, b) => byName(a.title, b.title) || byName(a.key, b.key));
+  const added = byTitle([...(p.planned.plan.added.includes('index.html') ? [{ title: 'Front page', key: 'index.html' }] : []), ...c.newPageKeys]);
   for (const { title, key } of added) lines.push(key === 'index.html' || key === `${title}.html` ? `New page: ${title}` : `New page: ${title} (at ${key})`);
   const named = [
     ['Changed page', c.changedPages],

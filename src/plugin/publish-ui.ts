@@ -5,7 +5,7 @@ import type { RemoteStore } from '../core/types.ts';
 import { changesOf, summaryLines, type Prepared } from '../publish/publish.ts';
 import type CofferPlugin from './main.ts';
 import { siteLink } from './settings.ts';
-import { button, buttonRow, message } from './ui.ts';
+import { button, buttonRow, message, paced } from './ui.ts';
 
 /** How many names a list shows before it says how many more there are. */
 const SHOWN = 30;
@@ -15,7 +15,7 @@ type State =
   | { kind: 'looking' }
   | { kind: 'lookFailed'; error: string }
   | { kind: 'preview'; prepared: Prepared; store: RemoteStore }
-  | { kind: 'publishing'; progress?: { done: number; total: number } }
+  | { kind: 'publishing' }
   /** A publish started in another window is running: nothing to show of its progress. */
   | { kind: 'busy' }
   | { kind: 'done' }
@@ -28,6 +28,7 @@ export class PublishModal extends Modal {
   /** Counts the looks, so the answer to one that was given up on is ignored. */
   private looks = 0;
   private closed = false;
+  private progressEl?: HTMLElement;
   private unsubscribe?: () => void;
 
   constructor(app: App, plugin: CofferPlugin) {
@@ -72,8 +73,9 @@ export class PublishModal extends Modal {
     // A second click, or another window's, finds the screen already past the preview.
     if (this.state.kind !== 'preview') return;
     this.show({ kind: 'publishing' });
+    const count = paced((text: string) => this.progressEl?.setText(text));
     try {
-      await this.plugin.publishSite(prepared, store, (done, total) => this.show({ kind: 'publishing', progress: { done, total } }));
+      await this.plugin.publishSite(prepared, store, (done, total) => count(`Uploading… ${done.toLocaleString()} of ${total.toLocaleString()}`));
     } catch (e) {
       const error = errorText(e);
       if (this.closed) new Notice(`Publishing the website failed: ${error}`, 10_000);
@@ -101,7 +103,7 @@ export class PublishModal extends Modal {
         break;
       case 'publishing':
       case 'busy':
-        c.createEl('p', { cls: 'coffer-progress', text: s.kind === 'publishing' && s.progress ? `Uploading… ${s.progress.done.toLocaleString()} of ${s.progress.total.toLocaleString()}` : 'Uploading…' });
+        this.progressEl = c.createEl('p', { cls: 'coffer-progress', text: 'Uploading…' });
         c.createDiv({ cls: 'coffer-hint', text: 'You can close this window; publishing carries on.' });
         this.buttons(c);
         break;
@@ -120,8 +122,8 @@ export class PublishModal extends Modal {
 
   /** What would change, the things worth a look, and the buttons to publish it or leave it. */
   private preview(c: HTMLElement, prepared: Prepared, store: RemoteStore): void {
-    const lines = summaryLines(prepared);
     const changes = changesOf(prepared);
+    const lines = summaryLines(prepared, changes);
     for (const line of lines.slice(0, 2)) c.createEl('p', { text: line });
     if (prepared.planned.plan.first) message(c, 'These pages will be readable by anyone who has the address.', 'coffer-note');
     if (prepared.site.report.whole && changes.newPages.length) message(c, 'The whole vault is published: every note is a page unless its properties say publish: false, or it is kept off the website in settings.', 'coffer-note');

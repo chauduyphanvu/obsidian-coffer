@@ -468,11 +468,12 @@ export class SettingsTab extends PluginSettingTab {
     const plugin = this.plugin;
     const card = block(setting);
     card.addClass('coffer-card');
+    let line: HTMLElement;
     const draw = () => {
       card.empty();
       const configured = plugin.configured();
       const { text, tone } = plugin.statusLine();
-      statusLine(card, text, tone);
+      line = statusLine(card, text, tone);
       if (configured) card.createDiv({ cls: 'coffer-sub', text: describeStorage(plugin.settings) });
       if (!configured) {
         card.createEl('p', {
@@ -493,7 +494,8 @@ export class SettingsTab extends PluginSettingTab {
       }
     };
     draw();
-    return plugin.onChange(() => {
+    return plugin.onChange((lineOnly) => {
+      if (lineOnly) return line.setText(plugin.statusLine().text);
       draw();
       // Finishing setup while this tab is open shows the parts that need a configured vault.
       this.refreshDomState();
@@ -512,6 +514,7 @@ function block(setting: Setting): HTMLElement {
 export class ProblemsModal extends Modal {
   private plugin: CofferPlugin;
   private unsubscribe?: () => void;
+  private line!: HTMLElement;
 
   constructor(app: App, plugin: CofferPlugin) {
     super(app);
@@ -520,7 +523,7 @@ export class ProblemsModal extends Modal {
 
   onOpen(): void {
     this.modalEl.addClass('coffer-modal');
-    this.unsubscribe = this.plugin.onChange(() => this.render());
+    this.unsubscribe = this.plugin.onChange((lineOnly) => (lineOnly ? this.line.setText(this.plugin.statusLine().text) : this.render()));
     this.render();
   }
 
@@ -536,7 +539,7 @@ export class ProblemsModal extends Modal {
     const problems = plugin.problems();
     this.setTitle(problems.some((p) => p.severity === 'critical') ? 'Sync needs your attention' : 'Sync');
     const { text, tone } = plugin.statusLine();
-    statusLine(c, text, tone);
+    this.line = statusLine(c, text, tone);
     if (!plugin.configured()) {
       button(buttonRow(c), 'Set up sync', () => {
         this.close();

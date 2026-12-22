@@ -249,6 +249,7 @@ test('days and times read as a person says them, with seconds only where two sha
   assert.notEqual(labels[0], labels[1]);
   assert.equal(labels[0], timeLabel(t, true));
   assert.equal(labels[2], timeLabel(t + 5 * 60_000));
+  assert.deepEqual(timeLabels([NaN, t]), [timeLabel(NaN), timeLabel(t)], 'a time that is no date does not stop the list');
 
   const items = [now - 1000, now - 2000, now - 86_400_000 * 1.5, now - 86_400_000 * 2];
   assert.deepEqual(byDay(items, (x) => x, now).map((d) => [d.day, d.items.length]), [['Today', 2], ['Yesterday', 1], [dayLabel(items[3], now), 1]]);
@@ -325,11 +326,11 @@ test('earlier times: a failure for the place chosen before is dropped; one for t
 test('sizes, filters and which files are worth counting lines for', () => {
   assert.deepEqual([0, 1, 999, 1000, 1500, 9_960, 12_345, 999_999, 1.2e9].map(sizeLabel), ['0 bytes', '1 byte', '999 bytes', '1.0 KB', '1.5 KB', '10 KB', '12 KB', '1.0 MB', '1.2 GB']);
   const path = 'Projects/2026/Plan ý.md';
-  assert.ok(matchesQuery(path, 'plan'));
-  assert.ok(matchesQuery(path, '  PROJ   plan '));
-  assert.ok(matchesQuery(path, ''));
-  assert.ok(matchesQuery(path, 'ý'.normalize('NFD')));
-  assert.ok(!matchesQuery(path, 'plan notes'));
+  assert.ok(matchesQuery('plan')(path));
+  assert.ok(matchesQuery('  PROJ   plan ')(path));
+  assert.ok(matchesQuery('')(path));
+  assert.ok(matchesQuery('ý'.normalize('NFD'))(path));
+  assert.ok(!matchesQuery('plan notes')(path));
   assert.ok(countable('a.md', 100));
   assert.ok(countable('board.canvas', 100));
   assert.ok(!countable('photo.png', 100));
@@ -499,10 +500,33 @@ test('links in a past note lead to the files of that time, as Obsidian resolves 
   assert.equal(links.resolve('lan', 'Welcome.md'), undefined, 'part of a name is not the name');
 });
 
+test('links into the past are the same whether the names were gone through ahead, only in part, or not at all', async () => {
+  const paths = Array.from({ length: 30_000 }, (_, i) => `Folder ${i % 40}/Sub ${i % 7}/Note ${i % 9000}.md`);
+  const whole = new PastLinks(paths);
+  const ahead = new PastLinks(paths);
+  await ahead.ready();
+  const part = new PastLinks(paths);
+  const going = part.ready();
+  const asked = ['Note 5', 'Sub 3/Note 8999', 'Folder 39/Sub 6/Note 8999', 'Note 9000'];
+  const found = asked.map((l) => whole.resolve(l, 'Folder 1/x.md'));
+  assert.deepEqual(asked.map((l) => part.resolve(l, 'Folder 1/x.md')), found);
+  assert.deepEqual(asked.map((l) => ahead.resolve(l, 'Folder 1/x.md')), found);
+  await going;
+  assert.deepEqual(asked.map((l) => part.resolve(l, 'Folder 1/x.md')), found);
+  assert.ok(found[0]);
+  assert.equal(found[3], undefined);
+});
+
 test('the files of a past time as folders: what is directly in each, by name with numbers in order', () => {
   const tree = folderTree(['b.md', 'A/2.md', 'A/10.md', 'A/Deep/x.md', 'a.md']);
   assert.deepEqual(tree.get(''), { folders: ['A'], files: ['a.md', 'b.md'] });
   assert.deepEqual(tree.get('A'), { folders: ['A/Deep'], files: ['A/2.md', 'A/10.md'] });
   assert.deepEqual(tree.get('A/Deep'), { folders: [], files: ['A/Deep/x.md'] });
   assert.deepEqual(folderTree([]).get(''), { folders: [], files: [] });
+  assert.equal(tree.get('Nowhere'), undefined);
+  // Names that sort as equal stay in the order they came in, however often the folder is asked for.
+  const same = folderTree(['a/1.md', 'A.md', 'á.md', 'a.md', 'A/1.md']);
+  assert.deepEqual(same.get(''), { folders: ['a', 'A'], files: same.get('')!.files });
+  assert.deepEqual([...same.get('')!.files].sort(), ['A.md', 'a.md', 'á.md']);
+  assert.equal(same.get(''), same.get(''));
 });

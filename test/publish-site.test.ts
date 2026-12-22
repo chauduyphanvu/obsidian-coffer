@@ -7,7 +7,7 @@ import type { RemoteStore } from '../src/core/types.ts';
 import { propertyValues, shareValues } from '../src/plugin/byproperty.ts';
 import { MANIFEST } from '../src/publish/deploy.ts';
 import { changesOf, preparePublish, publishPrepared, summaryLines } from '../src/publish/publish.ts';
-import { PUBLISH, buildSite, publishedInWhole, saysTrue, linkIndex, publishes, relativeHref, resolveLink, resolveLinkDetail, type Site, type SiteOptions, type VaultReader } from '../src/publish/site.ts';
+import { PUBLISH, buildSite, byName, publishedInWhole, saysTrue, linkIndex, publishes, relativeHref, resolveLink, resolveLinkDetail, sortNamed, type Site, type SiteOptions, type VaultReader } from '../src/publish/site.ts';
 import { THEME } from '../src/publish/theme.ts';
 import { MemoryStore } from '../src/stores/memory.ts';
 
@@ -1048,4 +1048,12 @@ test('the whole vault: every note is a page unless it says otherwise, and the sa
   const planned = { plan: { added: [], changed: [], removed: [], same: 0, bytes: 0, first: false }, hashes: new Map<string, string>(), before: null };
   assert.match(summaryLines({ site, planned })[0], /made of the whole vault except notes that say publish: false/);
   assert.doesNotMatch(summaryLines({ site: marked, planned })[0], /whole vault/);
+});
+
+test('a list sorted by name in one go is in the order its names compare in, those of one name by the tie', () => {
+  const names = ['b', 'B', 'a', 'Éa', 'éa', 'Z', '10', '2', '', 'a', 'İ', 'i', 'ß', 'SS'];
+  const items = names.map((name, at) => ({ name, at }));
+  const pairwise = [...items].sort((x, y) => byName(x.name, y.name) || y.at - x.at);
+  assert.deepEqual(sortNamed(items, (x) => x.name, (x, y) => y.at - x.at), pairwise);
+  assert.deepEqual(items.map((x) => x.name), names, 'the list given is left as it was');
 });

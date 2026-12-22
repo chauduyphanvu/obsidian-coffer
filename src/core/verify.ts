@@ -1,3 +1,4 @@
+import { breather } from './breathe.ts';
 import { pool } from './bytes.ts';
 import { placeKey } from './compact.ts';
 import type { SyncConfig } from './config.ts';
@@ -83,8 +84,11 @@ export async function verifyRepo(repo: Repo, o: Context): Promise<VerifyReport> 
   const logBroken = report.problems.some((p) => /^(log|snap)\//.test(p.object ?? ''));
   report.files = files.size;
   const { size: sizes, corrupt } = await packSizeMap(repo, packs, files.values());
+  const breathe = breather();
   const bad = checkPacks(files, movedBy, sizes, corrupt, report, problem);
+  await breathe();
   const damaged = chunksIn(files, bad);
+  await breathe();
   if (o.deep) await checkChunks(repo, o, files, bad, report, problem, (ref) => void damaged.set(placeKey(ref), ref));
   // Which earlier versions history offers is read off the log, which says so only when it is whole.
   if (o.history && !logBroken) {
@@ -266,6 +270,7 @@ async function replayLog(
     problem(`This device has seen commit ${o.seen.seq}, but the log ends at ${last}: newer commits are missing`, seqKey('log', o.seen.seq));
   }
 
+  const breathe = breather();
   const members = await repo.memberReplay();
   const snapKey = seqKey('snap', snapSeq);
   let snap: Awaited<ReturnType<Repo['readSnapshotWithHead']>> = null;
@@ -343,6 +348,7 @@ async function replayLog(
         }
       }
       o.onProgress?.({ phase: 'log', done: seq, total: last });
+      await breathe();
     }
   }
   // A member share's snapshot past the log's end cannot be checked, so it is not taken for the files.
@@ -416,6 +422,7 @@ async function checkChunks(
   const total = units.length;
 
   let done = 0;
+  const breathe = breather();
   await pool(packRanges(units.map((u) => u.ref), o.rangeGapBytes, MAX_RANGE), Math.min(o.concurrency, PARALLEL), async (r) => {
     let data: Uint8Array | null;
     try {
@@ -453,6 +460,7 @@ async function checkChunks(
       }
       report.chunks++;
       o.onProgress?.({ phase: 'chunks', done: ++done, total });
+      await breathe();
     }
   });
 }
