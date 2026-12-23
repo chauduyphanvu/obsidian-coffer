@@ -22,6 +22,7 @@
   background: var(--text-faint);
 }
 .coffer-status-line.is-ok .coffer-dot { background: var(--color-green); }
+.coffer-status-line.is-waiting .coffer-dot { background: var(--interactive-accent); }
 .coffer-status-line.is-busy .coffer-dot { background: var(--interactive-accent); animation: coffer-pulse 1.2s ease-in-out infinite; }
 .coffer-status-line.is-warning .coffer-dot { background: var(--color-orange); }
 .coffer-status-line.is-critical .coffer-dot { background: var(--color-red); }
@@ -55,6 +56,7 @@
 
 /* A settings row that holds one of Coffer's own blocks (the status card, devices, shared folders) */
 .setting-item.coffer-block { display: block; }
+body.is-phone .setting-item.coffer-add-device .setting-item-control { flex-wrap: wrap; }
 /* The group around the block draws its top edge already. */
 .coffer-device:first-child,
 .coffer-share:first-child { border-top: none; padding-top: 0; }
@@ -94,6 +96,16 @@
   word-break: break-all;
 }
 .coffer-hint { color: var(--text-muted); font-size: var(--font-ui-small); margin-top: var(--size-2-2); }
+/* A link to a guide on the website: quieter than anything there is to do. */
+.coffer-guide {
+  display: block;
+  width: fit-content;
+  margin-bottom: var(--size-4-2);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.coffer-guide:hover { color: var(--text-accent-hover); }
+.is-mobile .coffer-guide { display: flex; align-items: center; min-height: 44px; margin-bottom: 0; }
 .coffer-suggestion:empty { display: none; }
 .coffer-suggestion > code {
   display: block;
@@ -199,6 +211,8 @@ body:not(.is-phone) .modal.coffer-resolve { --dialog-width: 720px; }
 .coffer-side.is-kept { border-color: var(--interactive-accent); border-inline-start-color: var(--coffer-side-color); }
 .coffer-side.is-kept .coffer-side-state { color: var(--text-accent); }
 .coffer-side.is-dropped .coffer-changed { color: var(--text-faint); text-decoration: line-through; }
+/* Lines of an earlier version begin as not kept, and are read to decide: they stay plain. */
+.coffer-pane-preview .coffer-side.is-theirs.is-dropped .coffer-changed { color: var(--text-muted); text-decoration: none; }
 .coffer-none { color: var(--text-faint); font-style: italic; font-size: var(--font-ui-small); }
 
 .coffer-pick-label { margin-top: var(--size-4-3); font-weight: var(--font-semibold); }
@@ -250,6 +264,7 @@ body.is-phone .coffer-past button.coffer-back { display: inline-flex; width: aut
   color: var(--text-muted);
 }
 .coffer-list > .coffer-day:first-child { margin-top: 0; }
+.coffer-check-row + .coffer-list > .coffer-day:first-child { margin-top: var(--size-4-3); }
 .coffer-past .coffer-row {
   display: block;
   box-sizing: border-box;
@@ -464,6 +479,7 @@ body.is-mobile.theme-light .coffer-shares .coffer-buttons > button:not(.mod-cta)
   border-radius: 50%;
   background: var(--color-green);
 }
+.coffer-share.is-waiting .coffer-share-dot { background: var(--interactive-accent); }
 .coffer-share.is-warning .coffer-share-dot { background: var(--color-orange); }
 .coffer-share.is-critical .coffer-share-dot { background: var(--color-red); }
 .coffer-share.is-critical .coffer-share-status { color: var(--text-error); }
@@ -513,6 +529,26 @@ body.is-phone .coffer-share-actions { flex-basis: 100%; }
 }
 .is-mobile .coffer-policy .coffer-buttons > button { min-height: 44px; }
 
+/* The report for a bug report, shown whole before it is copied. */
+.coffer-report {
+  min-height: 10em;
+  max-height: 50vh;
+  overflow: auto;
+  margin: 0;
+  padding: var(--size-4-2) var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.coffer-modal .coffer-report + .coffer-buttons { align-items: center; }
+.coffer-modal .coffer-report + .coffer-buttons > a { flex: 1 1 auto; }
+.coffer-report-row { margin-top: var(--size-4-2); }
+
 /* A shared folder another device of this vault offers. */
 .coffer-share.coffer-offer .coffer-share-name { font-weight: var(--font-medium); }
 
@@ -523,6 +559,20 @@ body.is-phone .coffer-share-actions { flex-basis: 100%; }
 .coffer-activity-files { padding-inline-start: var(--size-4-4); }
 .coffer-past .coffer-activity-files .coffer-row { font-size: var(--font-ui-small); }
 .coffer-activity-event .coffer-row-title { font-weight: var(--font-normal); color: var(--text-muted); }
+.coffer-past .coffer-activity-files > details.coffer-plan { margin-top: 0; }
+.coffer-past .coffer-activity-files > details.coffer-plan > summary { padding: var(--size-4-2) var(--size-4-3); font-size: var(--font-ui-small); color: var(--text-muted); }
+/* Between what is new since the list was last shown and what is not. */
+.coffer-new-above {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-3);
+  margin: var(--size-4-4) var(--size-4-3) var(--size-4-2);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  text-align: center;
+}
+.coffer-new-above::before,
+.coffer-new-above::after { content: ''; flex: 1 0 var(--size-4-8); border-top: 1px solid var(--interactive-accent); }
 
 /* A suggestion that can not be opened, with its Dismiss button. */
 .coffer-suggestion-bad .coffer-buttons { margin-top: var(--size-4-2); }
@@ -580,3 +630,114 @@ body.is-phone .coffer-share-actions { flex-basis: 100%; }
 .coffer-merge-row { display: flex; gap: var(--size-4-3); padding: var(--size-2-1) 0; font-size: var(--font-ui-small); }
 .coffer-merge-kind { flex: none; width: 7.5em; color: var(--text-muted); }
 .coffer-merge-path { min-width: 0; overflow-wrap: anywhere; }
+
+/* A sync paused before deleting many files: how many in each folder, and every name to unfold. */
+.coffer-deletes { margin-top: var(--size-4-2); overflow-wrap: anywhere; }
+.coffer-deletes-list { max-height: 40vh; overflow-y: auto; }
+.is-mobile .coffer-deletes details.coffer-plan > summary { padding: var(--size-4-3) 0; }
+
+/* What came in lately from the vault's other devices, on the status window. */
+.coffer-recent { margin-top: var(--size-2-2); font-size: var(--font-ui-small); overflow-wrap: anywhere; }
+.coffer-recent .coffer-open { white-space: normal; }
+/* Names in running text: tall enough to tap by their padding, which does not push the lines apart. */
+.is-mobile .coffer-recent { line-height: 2; }
+.is-mobile .coffer-recent .coffer-open { display: inline; padding: var(--size-4-2) 0; }
+
+/* A password box, and the button in it that shows what was typed. */
+.coffer-secret { position: relative; }
+.coffer-secret > input {
+  width: 100%;
+  font-size: var(--font-ui-medium);
+  padding-inline-end: 40px;
+}
+.coffer-secret > .coffer-eye {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: 36px;
+  height: auto;
+  padding: 0;
+}
+.is-mobile .coffer-secret > input { min-height: 44px; padding-inline-end: 52px; }
+.is-mobile .coffer-secret > .coffer-eye { width: 48px; }
+
+/* What is wrong with a box, right under it. */
+.coffer-field > input[aria-invalid='true'],
+.coffer-field > textarea[aria-invalid='true'],
+.coffer-secret > input[aria-invalid='true'] { border-color: var(--text-error); }
+.coffer-field > .coffer-error { margin: var(--size-2-2) 0 0; }
+
+/* The setup link as a code for a phone's camera. It brings its own white background and margin, which no theme may change. */
+.coffer-qr {
+  display: block;
+  width: min(100%, 400px);
+  height: auto;
+  margin: var(--size-4-3) auto 0;
+}
+
+/* Words that changed inside a line: underlined as well as coloured, so that colour never says it alone. */
+.coffer-word {
+  border-radius: 2px;
+  text-decoration: underline 2px;
+  text-underline-offset: 0.15em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.coffer-diff-line.is-added .coffer-word { background: rgba(var(--color-green-rgb), 0.25); text-decoration-color: var(--color-green); }
+.coffer-diff-line.is-removed .coffer-word { background: rgba(var(--color-red-rgb), 0.22); text-decoration-color: var(--color-red); }
+.coffer-side.is-mine .coffer-word { background: rgba(var(--color-blue-rgb), 0.2); text-decoration-color: var(--coffer-side-color); }
+.coffer-side.is-theirs .coffer-word { background: rgba(var(--color-purple-rgb), 0.2); text-decoration-color: var(--coffer-side-color); }
+.coffer-side.is-dropped .coffer-word { background: none; }
+/* A line that is new on its side as a whole, among lines with only words marked. */
+.coffer-side .coffer-line.is-whole { border-inline-start: 2px solid var(--coffer-side-color); padding-inline-start: var(--size-4-2); }
+
+/* A side of a change is tapped to keep it. Its text can still be selected, which a tap is told apart from. */
+.coffer-side { cursor: pointer; }
+.coffer-side:focus-visible { outline: 2px solid var(--background-modifier-border-focus); outline-offset: 1px; }
+@media (hover: hover) {
+  .coffer-side:hover { background: var(--background-modifier-hover); }
+}
+.coffer-side .coffer-lines { position: relative; user-select: text; -webkit-user-select: text; }
+.coffer-lines.is-folded {
+  max-height: var(--coffer-fold);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 3em), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 3em), transparent);
+}
+.coffer-change-top { scroll-margin-top: var(--size-4-4); }
+
+/* The bar at the bottom of the resolver: which change, what to keep, and on to the next. */
+.coffer-resolve .coffer-foot { margin-top: var(--size-4-3); padding-top: var(--size-4-2); }
+.coffer-resolve .coffer-foot > .coffer-resolve-nav { margin-bottom: var(--size-4-2); }
+.coffer-resolve .coffer-foot > .coffer-buttons { margin-top: var(--size-4-2); }
+.coffer-keep { display: flex; align-items: center; gap: var(--size-4-2); }
+.coffer-keep > .coffer-pick-label { flex: none; margin-top: 0; }
+.coffer-keep > .coffer-pick { flex: 1 1 auto; min-width: 0; margin-top: 0; }
+.coffer-resolve-left { color: var(--text-muted); font-size: var(--font-ui-small); font-weight: var(--font-normal); }
+
+/* Words only a screen reader gets. Out of the way of the layout, and not copied along with the text around them. */
+.coffer-unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+body > .coffer-unseen { top: 0; left: 0; }
+/* Keeps them inside the box that scrolls. */
+.coffer-diff { position: relative; }
+
+/* A title, or part of a screen, that holds the focus while what had it is away. Nothing there can be pressed. */
+.coffer-modal [tabindex='-1']:focus,
+.coffer-rewind [tabindex='-1']:focus,
+.coffer-block[tabindex='-1']:focus { outline: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .coffer-status-line.is-busy .coffer-dot { animation: none; }
+  .coffer-modal,
+  .coffer-modal *,
+  .coffer-rewind * { scroll-behavior: auto; }
+}

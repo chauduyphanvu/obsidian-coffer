@@ -19,6 +19,7 @@ Secrets come from environment variables: `COFFER_PASSPHRASE`, and `COFFER_ACCESS
 ## Common commands
 
 - `watch`: keep the vault in sync. Add `--publish` to publish the website after syncs that change something.
+- `sync`: sync once. If storage no longer holds the vault this device synced, it stops and writes nothing. When the old data is not coming back, `sync --new-vault` starts a new vault from the files here.
 - `status`: check storage access, the sync state, and conflict copies, without writing to storage. Add `--json` for scripts. It exits with `1` when something is wrong.
 - `export <dir>`: write a decrypted copy of the vault into an empty folder, for your usual backups. Add `--at=<time>` for the vault at an earlier time.
 - `activity`: list the latest changes, each after its number. `undo <number>` takes one of them back out and keeps everything done since. Add `--dry-run` to see what would change.

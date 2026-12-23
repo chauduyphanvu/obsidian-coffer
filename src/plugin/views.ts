@@ -1,24 +1,30 @@
-import { Modal, Notice, PluginSettingTab, type App, type ButtonComponent, type Setting, type SettingDefinitionItem, type SettingGroupItem } from 'obsidian';
+import { Modal, Notice, PluginSettingTab, TFile, type App, type ButtonComponent, type Setting, type SettingDefinitionItem, type SettingGroupItem } from 'obsidian';
+import { keepsUpText, listDevices, withCommits, type DeviceStatus } from '../core/devices.ts';
 import { PassphraseUnknownError } from '../core/engine.ts';
 import { conflictOriginal } from '../core/paths.ts';
 import { errorText } from '../core/text.ts';
+import { recentArrivals } from './activity.ts';
 import { chooseDeferred } from './deferred.ts';
 import type CofferPlugin from './main.ts';
+import { lookup } from './obsidianfs.ts';
 import { resolveConflict } from './resolve.ts';
 import { describeStorage, hasStorageAddress, labelOf, parseNumberSetting, passphraseProblem, siteAtVaultStorage, type Share } from './settings.ts';
 import { WhatsSharedModal } from './byproperty-ui.ts';
-import { momentLabel } from './restore.ts';
-import { SetupModal } from './setup.ts';
+import { PhoneCodeModal, SetupModal } from './setup.ts';
 import { BranchesModal, switchToMain } from './branches.ts';
+import { deletedBy, folderCounts, type Deletes } from './deletes.ts';
+import { GetBackModal } from './getback-ui.ts';
+import { guideAddress } from './guides.ts';
+import { newPassphraseBox } from './joining.ts';
 import { renderDevices } from './devices.ts';
 import { RemoveUnverifiedModal } from './people.ts';
 import { confirmStopSharing, downloadAgain, renderShares } from './sharing.ts';
 import { SendSuggestionModal } from './inbox.ts';
 import { sentNote } from './suggestions.ts';
-import { isConflictProblem, isUnsentProblem, leftInStorage, passphraseFailure, quietText, type Problem } from './status.ts';
+import { isConflictProblem, isUnsentProblem, leftInStorage, passphraseFailure, publishedText, quietText, startAgainTexts, type Problem } from './status.ts';
 import { RepairModal } from './timemachine.ts';
 import { stunProblem } from './live.ts';
-import { button, buttonRow, field, message, openLink, passphraseFields, statusLine } from './ui.ts';
+import { boxError, button, buttonRow, drawRows, field, guideLink, keepPlace, message, openLink, passphraseFields, rowOf, statusLine, type Box } from './ui.ts';
 
 type SecretKey = 'accessKeySecret' | 'secretKeySecret' | 'passphraseSecret' | 'webdavPasswordSecret';
 type TextKey = 'endpoint' | 'region' | 'bucket' | 'prefix' | 'deviceName' | 'webdavUrl' | 'webdavUser' | 'liveStun';
@@ -159,16 +165,22 @@ export class SettingsTab extends PluginSettingTab {
         });
       },
     });
-    const lastPublished = (at: number) => (at ? `Last published ${momentLabel(at, Date.now())}.` : 'Not published yet.');
 
     return [
       { name: 'Sync status', searchable: false, render: (setting) => this.renderCard(setting) },
       {
+        ...action('Guides', 'Short answers to “how do I…”, and pages on storage, history, branches and shared folders. They open in your browser.', 'Open the guides', () =>
+          window.open(guideAddress('all'), '_blank'),
+        ),
+        aliases: ['help', 'documentation', 'recipes', 'website'],
+      },
+      {
         name: 'Add another device',
         desc: 'Install Coffer there, choose "I already sync another device", and paste this link. It is encrypted with your passphrase.',
-        aliases: ['setup link', 'new device'],
+        aliases: ['setup link', 'new device', 'phone', 'QR code'],
         visible: () => plugin.configured(),
         render: (setting) => {
+          setting.settingEl.addClass('coffer-add-device');
           // Made before the tap: making it takes a moment, and a phone only lets the tap itself write to the clipboard.
           const link = plugin.setupLink();
           setting.addButton((b) => {
@@ -180,6 +192,17 @@ export class SettingsTab extends PluginSettingTab {
                 new Notice('Setup link copied.');
               } catch (e) {
                 new Notice(`Could not copy the setup link: ${errorText(e)}`, 8000);
+              }
+            });
+            link.then(ready, ready);
+          });
+          setting.addButton((b) => {
+            const ready = () => void b.setDisabled(false);
+            b.setButtonText('Show a code for your phone').setDisabled(true).onClick(async () => {
+              try {
+                new PhoneCodeModal(this.app, await link).open();
+              } catch (e) {
+                new Notice(`Could not make the code: ${errorText(e)}`, 8000);
               }
             });
             link.then(ready, ready);
@@ -343,6 +366,16 @@ export class SettingsTab extends PluginSettingTab {
             displayValue: () => `versions kept ${s.retentionDays} days`,
             items: [
               {
+                ...action(
+                  'Get something back',
+                  'Deleted text, a deleted file, a change that went wrong, or a folder as it was: say what happened, and Coffer opens what helps.',
+                  'Choose…',
+                  () => new GetBackModal(this.app, plugin, () => (this.app as unknown as { setting: { close(): void } }).setting.close()).open(),
+                  () => !plugin.configured(),
+                ),
+                aliases: ['restore', 'undo', 'deleted', 'recover', 'version history'],
+              },
+              {
                 name: 'A note edited on two devices',
                 desc: 'Overlapping edits and non-text files always keep both versions.',
                 aliases: ['conflict', 'merge'],
@@ -438,7 +471,7 @@ export class SettingsTab extends PluginSettingTab {
                 render: (setting) => {
                   let publish!: ButtonComponent;
                   const draw = () => {
-                    setting.setDesc(lastPublished(site().lastPublished));
+                    setting.setDesc(publishedText(site(), plugin.publishing, Date.now()));
                     publish.setDisabled(!plugin.siteConfigured() || siteAtVaultStorage(site(), plugin.settings));
                   };
                   setting.addButton((b) => (publish = b.setButtonText('Publish…').onClick(() => void import('./publish-ui.ts').then(({ PublishModal }) => new PublishModal(this.app, plugin).open()))));
@@ -486,17 +519,17 @@ export class SettingsTab extends PluginSettingTab {
         return;
       }
       const row = buttonRow(card);
-      button(row, plugin.running ? 'Syncing…' : 'Sync now', () => plugin.sync(true), 'cta').setDisabled(plugin.running);
+      button(row, plugin.running ? 'Syncing…' : 'Sync now', () => plugin.sync(true), 'cta', 'sync').setDisabled(plugin.running);
       const problems = plugin.problems();
       if (problems.length) {
         const critical = problems.some((p) => p.severity === 'critical');
-        button(row, critical ? (problems.length === 1 ? 'See the problem' : `See ${problems.length} problems`) : 'Review', () => plugin.openStatus(), critical ? 'warning' : 'plain');
+        button(row, critical ? (problems.length === 1 ? 'See the problem' : `See ${problems.length} problems`) : 'Review', () => plugin.openStatus(), critical ? 'warning' : 'plain', 'problems');
       }
     };
     draw();
     return plugin.onChange((lineOnly) => {
-      if (lineOnly) return line.setText(plugin.statusLine().text);
-      draw();
+      if (lineOnly) return updateLine(line, plugin);
+      keepPlace(card, draw);
       // Finishing setup while this tab is open shows the parts that need a configured vault.
       this.refreshDomState();
     });
@@ -510,11 +543,26 @@ function block(setting: Setting): HTMLElement {
   return setting.settingEl;
 }
 
+/** Brings `line`, made by `statusLine`, up to date in place. */
+function updateLine(line: HTMLElement, plugin: CofferPlugin): void {
+  const { text, tone } = plugin.statusLine();
+  line.setText(text);
+  if (line.parentElement) line.parentElement.className = `coffer-status-line is-${tone}`;
+}
+
 /** Every open problem with what can be done about it, or "all good". */
 export class ProblemsModal extends Modal {
   private plugin: CofferPlugin;
   private unsubscribe?: () => void;
   private line!: HTMLElement;
+  private quiet?: HTMLElement;
+  /** The lists of files to delete that are unfolded, which they stay when the problems are drawn again. */
+  private unfolded = new Set<string>();
+  private devicesEl?: HTMLElement;
+  private devices?: { others: DeviceStatus[]; line?: string };
+  /** The vault's newest commit when the devices were last asked for. */
+  private devicesAt?: number;
+  private loading = false;
 
   constructor(app: App, plugin: CofferPlugin) {
     super(app);
@@ -523,8 +571,23 @@ export class ProblemsModal extends Modal {
 
   onOpen(): void {
     this.modalEl.addClass('coffer-modal');
-    this.unsubscribe = this.plugin.onChange((lineOnly) => (lineOnly ? this.line.setText(this.plugin.statusLine().text) : this.render()));
+    this.unsubscribe = this.plugin.onChange((lineOnly) => {
+      if (lineOnly) return this.retell();
+      this.render();
+      void this.loadDevices();
+    });
     this.render();
+    void this.loadDevices();
+  }
+
+  private quietLine(): string {
+    const { plugin } = this;
+    return quietText(plugin.offline(), plugin.waiting(), plugin.settings.syncConfigDir);
+  }
+
+  private retell(): void {
+    updateLine(this.line, this.plugin);
+    this.quiet?.setText(this.quietLine());
   }
 
   onClose(): void {
@@ -533,6 +596,10 @@ export class ProblemsModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     const plugin = this.plugin;
     c.empty();
@@ -545,11 +612,75 @@ export class ProblemsModal extends Modal {
         this.close();
         new SetupModal(this.app, plugin, 'start').open();
       }, 'cta');
+      this.report(c);
       return;
     }
-    if (!problems.length && !plugin.running) c.createEl('p', { cls: 'coffer-intro', text: quietText(plugin.offline(), plugin.waiting()) });
+    this.quiet = !problems.length && !plugin.running ? c.createEl('p', { cls: 'coffer-intro', text: this.quietLine() }) : undefined;
     for (const p of problems) this.problem(c, p);
-    button(buttonRow(c), plugin.running ? 'Syncing…' : 'Sync now', () => plugin.sync(true), problems.length ? 'plain' : 'cta').setDisabled(plugin.running);
+    if (!problems.length) {
+      this.recent(c);
+      this.devicesEl = c.createDiv();
+      this.drawDevices();
+    }
+    button(buttonRow(c), plugin.running ? 'Syncing…' : 'Sync now', () => plugin.sync(true), problems.length ? 'plain' : 'cta', 'sync').setDisabled(plugin.running);
+    this.report(c);
+  }
+
+  private report(parent: HTMLElement): void {
+    const row = buttonRow(parent);
+    row.addClass('coffer-report-row');
+    button(row, 'Copy a report…', () => this.plugin.openReport());
+  }
+
+  /** What came in lately from the vault's other devices, each name a link to its note. */
+  private recent(parent: HTMLElement): void {
+    const { plugin } = this;
+    const rows = recentArrivals(plugin.recent.arrivals, {
+      device: plugin.settings.deviceName,
+      configDir: this.app.vault.configDir,
+      here: (path) => lookup(this.app, path) instanceof TFile,
+      now: Date.now(),
+    });
+    for (const pieces of rows) {
+      const row = parent.createDiv({ cls: 'coffer-recent' });
+      for (const piece of pieces) {
+        if (typeof piece === 'string') row.appendText(piece);
+        else openLink(row, this.app, piece.name, piece.path, () => this.close());
+      }
+    }
+  }
+
+  private drawDevices(): void {
+    const { devicesEl, devices } = this;
+    if (!devicesEl || !devices) return;
+    devicesEl.empty();
+    for (const d of devices.others) message(devicesEl, keepsUpText(d, Date.now(), devices.line), 'coffer-hint');
+  }
+
+  /**
+   * Asks storage how far the vault's other devices are, now that the window is up, and again once a sync moved the
+   * vault on. Out of reach, it says nothing: the status line does.
+   */
+  private async loadDevices(): Promise<void> {
+    const { plugin } = this;
+    if (this.loading || plugin.running || !plugin.configured() || plugin.offline() || plugin.problems().length) return;
+    const engine = plugin.getEngine();
+    // Before the first sync, asking would open storage, which starts a vault where there is none.
+    if (!engine.position() || engine.position() === this.devicesAt) return;
+    this.loading = true;
+    try {
+      const view = await engine.view();
+      const seq = (this.devicesAt = view.st.lastSeq);
+      const line = view.st.line?.id;
+      const others = (await listDevices(view)).filter((d) => !d.isSelf);
+      const { recent } = plugin;
+      this.devices = { others: recent.line === (line ?? '') ? withCommits(others, recent.arrivals, seq, line) : others, line };
+      this.drawDevices();
+    } catch {
+      this.devicesAt ??= engine.position();
+    } finally {
+      this.loading = false;
+    }
   }
 
   private problem(parent: HTMLElement, p: Problem): void {
@@ -558,13 +689,17 @@ export class ProblemsModal extends Modal {
     const share = p.share ? plugin.settings.shares.find((s) => s.id === p.share) : undefined;
     if (p.share && !share) return;
     const card = parent.createDiv({ cls: `coffer-problem is-${p.severity}` });
+    rowOf(card, `${p.share ?? ''} ${p.id}`);
     card.createDiv({ cls: 'coffer-problem-title', text: p.title });
     card.createDiv({ cls: 'coffer-problem-detail', text: p.detail });
+    if (p.guide) guideLink(card, 'What this means', p.guide);
+    if (p.deletes) this.deletes(card, p, p.deletes, share);
     if (p.files?.length) {
       const list = card.createDiv({ cls: 'coffer-files' });
       const close = () => this.close();
       for (const path of p.files.slice(0, 20)) {
         const row = list.createDiv({ cls: 'coffer-file' });
+        rowOf(row, path);
         row.createSpan({ text: path });
         if (isConflictProblem(p)) {
           openLink(row, this.app, 'Original', conflictOriginal(path), close);
@@ -603,6 +738,10 @@ export class ProblemsModal extends Modal {
       case 'accept-storage':
         button(row, 'Carry on from storage as it is…', () => new AcceptStorageModal(this.app, plugin, share).open(), 'warning');
         break;
+      case 'start-again':
+        button(row, 'Look again', () => plugin.sync(true), 'cta');
+        if (!plugin.receivesOnly()) button(row, "Start again from this device's files…", () => new StartAgainModal(this.app, plugin).open(), 'warning');
+        break;
       case 'switch-main':
         button(row, 'Switch to the main line', () => switchToMain(plugin), 'cta');
         button(row, 'Branches…', () => new BranchesModal(this.app, plugin).open());
@@ -631,6 +770,103 @@ export class ProblemsModal extends Modal {
       button(row, 'Send as a suggestion…', () => new SendSuggestionModal(this.app, plugin, share).open(), 'cta');
     }
   }
+
+  /** Which files a paused sync would delete: how many in each folder, who deleted them, and every name to unfold. */
+  private deletes(card: HTMLElement, p: Problem, { here, there }: Deletes, share?: Share): void {
+    const part = (side: string, paths: string[], by: string) => {
+      if (!paths.length) return;
+      const box = card.createDiv({ cls: 'coffer-deletes' });
+      if (here.length && there.length) box.createDiv({ cls: 'coffer-section-title', text: side });
+      box.createDiv({ text: folderCounts(paths, share && !share.property ? share.folder : '') });
+      message(box, by, 'coffer-hint');
+      const id = `${p.share ?? ''} ${side}`;
+      const details = box.createEl('details', { cls: 'coffer-plan' });
+      details.createEl('summary', { text: paths.length === 1 ? 'Show the file' : `Show all ${paths.length.toLocaleString()} files` });
+      const list = details.createDiv({ cls: 'coffer-files coffer-deletes-list' });
+      const draw = () => {
+        if (list.hasChildNodes()) return;
+        drawRows(list, paths.length, (i) => {
+          const row = list.createDiv({ cls: 'coffer-file' });
+          rowOf(row, paths[i]);
+          row.createSpan({ text: paths[i] });
+          openLink(row, this.app, 'Open', paths[i], () => this.close());
+        });
+      };
+      details.open = this.unfolded.has(id);
+      if (details.open) draw();
+      details.addEventListener('toggle', () => {
+        if (details.open) this.unfolded.add(id);
+        else this.unfolded.delete(id);
+        if (details.open) draw();
+      });
+    };
+    part('On this device', here.map((f) => f.path), deletedBy(here, Date.now()));
+    part('In storage', there, 'No longer on this device.');
+  }
+}
+
+/** After storage was found without the vault: what starting again from this device's files means, and a confirmation. */
+class StartAgainModal extends Modal {
+  private plugin: CofferPlugin;
+  private busy = false;
+  /** Its turn came, after any sync that was running: closing the window calls it off no more. */
+  private begun = false;
+  private closed = false;
+  private error = '';
+
+  constructor(app: App, plugin: CofferPlugin) {
+    super(app);
+    this.plugin = plugin;
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass('coffer-modal');
+    this.render();
+  }
+
+  private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
+    const c = this.contentEl;
+    c.empty();
+    this.setTitle("Start again from this device's files?");
+    c.createEl('p', { cls: 'coffer-intro', text: 'Do this only when you know why your storage no longer holds this vault, and that it is not coming back.' });
+    const what = c.createEl('ul', { cls: 'coffer-what' });
+    for (const text of startAgainTexts(this.plugin.onlyInStorage())) what.createEl('li', { text });
+    message(c, this.error);
+    const row = buttonRow(c);
+    button(row, 'Cancel', () => this.close()).setDisabled(this.begun);
+    button(row, this.busy ? 'Starting again…' : 'Start again', () => this.startAgain(), 'warning', 'start again').setDisabled(this.busy);
+  }
+
+  private async startAgain(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.render();
+    try {
+      await this.plugin.startAgain(() => this.begin());
+      this.close();
+    } catch (e) {
+      this.busy = this.begun = false;
+      this.error = `Could not start again: ${errorText(e)}`;
+      this.render();
+    }
+  }
+
+  private begin(): boolean {
+    if (this.closed) return false;
+    this.begun = true;
+    this.render();
+    return true;
+  }
+
+  onClose(): void {
+    this.closed = true;
+    this.contentEl.empty();
+  }
 }
 
 /** After the history in storage turned out not to be the one this device saw: what carrying on means, and a confirmation. */
@@ -652,6 +888,10 @@ class AcceptStorageModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     this.setTitle(this.share ? `Carry on with “${labelOf(this.share)}” from storage as it is?` : 'Carry on from storage as it is?');
@@ -670,7 +910,7 @@ class AcceptStorageModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close());
-    button(row, this.busy ? 'Carrying on…' : 'Carry on from storage', () => this.accept(), 'warning').setDisabled(this.busy);
+    button(row, this.busy ? 'Carrying on…' : 'Carry on from storage', () => this.accept(), 'warning', 'carry on').setDisabled(this.busy);
   }
 
   private async accept(): Promise<void> {
@@ -698,7 +938,9 @@ class EnterPassphraseModal extends Modal {
   private plugin: CofferPlugin;
   private share?: Share;
   private value = '';
-  private error = '';
+  private busy = false;
+  private box!: Box;
+  private saveButton!: ButtonComponent;
 
   constructor(app: App, plugin: CofferPlugin, share?: Share) {
     super(app);
@@ -707,14 +949,8 @@ class EnterPassphraseModal extends Modal {
   }
 
   onOpen(): void {
+    const { contentEl: c, share } = this;
     this.modalEl.addClass('coffer-modal');
-    this.render();
-  }
-
-  private render(): void {
-    const c = this.contentEl;
-    c.empty();
-    const share = this.share;
     this.setTitle(share ? `Passphrase of “${share.folder}”` : 'Enter the passphrase');
     c.createEl('p', {
       cls: 'coffer-intro',
@@ -722,17 +958,30 @@ class EnterPassphraseModal extends Modal {
         ? 'Use the passphrase this shared folder was shared with. Whoever shared it can tell you.'
         : 'Use the passphrase your other devices use now. If it was changed elsewhere, that is the new one.',
     });
-    field(c, 'Passphrase', { value: this.value, password: true }, (v) => (this.value = v));
-    message(c, this.error);
-    button(buttonRow(c), 'Save and sync', async () => {
-      if (!this.value) return;
-      await this.plugin.setSecret('passphraseSecret', 'coffer-passphrase', this.value, share);
-      const out = await this.plugin.sync(true, false, true);
-      if ((share ? out.shares?.get(share.id) : out)?.problem?.id === 'passphrase') {
-        this.error = 'That is not it either.';
-        this.render();
-      } else this.close();
-    }, 'cta');
+    const act = () => this.save();
+    this.box = field(c, 'Passphrase', { password: true, onEnter: act }, (v) => (this.value = v));
+    this.saveButton = button(buttonRow(c), 'Save and sync', act, 'cta', 'save');
+  }
+
+  private async save(): Promise<void> {
+    const { plugin, share } = this;
+    if (this.busy || !this.value) return;
+    this.busy = true;
+    boxError(this.box, '');
+    keepPlace(this.contentEl, () => this.saveButton.setButtonText('Syncing…').setDisabled(true));
+    let wrong = 'That is not it either.';
+    try {
+      await plugin.setSecret('passphraseSecret', 'coffer-passphrase', this.value, share);
+      const out = await plugin.sync(true, false, true);
+      if ((share ? out.shares?.get(share.id) : out)?.problem?.id !== 'passphrase') return this.close();
+    } catch (e) {
+      wrong = `Could not save and sync: ${errorText(e)}`;
+    }
+    this.busy = false;
+    keepPlace(this.contentEl, () => {
+      this.saveButton.setButtonText('Save and sync').setDisabled(false);
+      boxError(this.box, wrong);
+    });
   }
 
   onClose(): void {
@@ -754,13 +1003,13 @@ class PassphraseModal extends Modal {
     this.modalEl.addClass('coffer-modal');
     this.setTitle('Change the passphrase');
     c.createEl('p', { cls: 'coffer-intro', text: 'Nothing is re-uploaded. Each other device asks for the new passphrase once.' });
-    passphraseFields(c, entry, { label: 'New passphrase' });
-    button(buttonRow(c), 'Change passphrase', async () => {
+    let busy = false;
+    const change = async () => {
+      if (busy) return;
       const problem = passphraseProblem(entry.passphrase, entry.repeat);
-      if (problem) {
-        new Notice(problem);
-        return;
-      }
+      if (problem) return boxError(boxes[newPassphraseBox(entry.passphrase, entry.repeat, problem)!], problem);
+      busy = true;
+      keepPlace(c, () => changeButton.setButtonText('Changing…').setDisabled(true));
       try {
         await this.plugin.changePassphrase(entry.passphrase);
         this.close();
@@ -778,8 +1027,13 @@ class PassphraseModal extends Modal {
           ),
           0,
         );
+      } finally {
+        busy = false;
+        keepPlace(c, () => changeButton.setButtonText('Change passphrase').setDisabled(false));
       }
-    }, 'cta');
+    };
+    const boxes = passphraseFields(c, entry, { label: 'New passphrase', onEnter: change });
+    const changeButton = button(buttonRow(c), 'Change passphrase', change, 'cta', 'change');
   }
 
   onClose(): void {

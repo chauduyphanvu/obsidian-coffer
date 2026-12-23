@@ -69,7 +69,8 @@ export interface Site {
 }
 
 const BOM = '\uFEFF';
-const INDEX = 'index.html';
+/** The front page's file on the site. */
+export const INDEX = 'index.html';
 const STYLE = 'site.css';
 /** The site's own files and the location's: no page or file of the vault may have one of these names, in any letter case. */
 const RESERVED = [INDEX, STYLE, MANIFEST, 'vault.json'];
@@ -311,6 +312,9 @@ export function relativeHref(fromKey: string, toKey: string): string {
 
 // The site.
 
+/** The file on the site of the note with this vault key, unless it is the front page. */
+export const pageFile = (key: string) => `${key.slice(0, -3)}.html`;
+
 /** A note on the site. */
 interface Page {
   path: string;
@@ -485,7 +489,7 @@ export async function buildSite(vault: VaultReader, o: SiteOptions): Promise<Sit
   }
   for (const p of candidates) {
     if (p === home) continue;
-    p.site = `${p.key.slice(0, -3)}.html`;
+    p.site = pageFile(p.key);
     if (taken.has(p.site.toLowerCase())) {
       leave(p.path, p.key, 'clash');
       continue;

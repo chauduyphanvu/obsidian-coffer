@@ -3,13 +3,15 @@ import { breather } from '../core/breathe.ts';
 import { pool } from '../core/bytes.ts';
 import { compileExcludes, type SyncConfig } from '../core/config.ts';
 import { deleteLimit, type GcCounts, type RepairReport, type SyncEngine } from '../core/engine.ts';
-import { diffCounts, lineDiff, mergeFor, type DiffRegion } from '../core/merge.ts';
-import { ext, vaultKey } from '../core/paths.ts';
+import { diffCounts, lineDiff, mergeFor, pairLines, type DiffRegion } from '../core/merge.ts';
+import { ext, fileName, vaultKey } from '../core/paths.ts';
 import { DAY } from '../core/retention.ts';
+import { isInside } from '../core/scopedfs.ts';
 import { errorText, plural } from '../core/text.ts';
 import { operationMoves, type CommitSummary, type Operation, type RestorePlan, type UndoPlan, type UndoSkip } from '../core/timeline.ts';
 import type { Entry, FileStat } from '../core/types.ts';
 import type { VerifyReport } from '../core/verify.ts';
+import type { PickerLabels } from './settle.ts';
 import { MAX_COMPARE_BYTES, asText, describeFailure, sameBytes } from './status.ts';
 
 /** `add` brings back a file that is not there now, `change` replaces one that is, `remove` takes one away. */
@@ -55,6 +57,25 @@ export function sentNote(n: number, receivesOnly: boolean): string {
   return `The restored ${n === 1 ? 'file stays' : 'files stay'} on this device and ${n === 1 ? 'is' : 'are'} not sent, because this device only receives changes.`;
 }
 
+/** What the picker says when lines of an earlier version are brought back into the note as it is now. */
+export const BRING_BACK: PickerLabels = {
+  mine: 'As it is now',
+  theirs: 'From this version',
+  allMine: 'Leave all as it is now',
+  allTheirs: 'Bring back all',
+  both: 'Both keeps the lines as they are now first, then the ones from this version.',
+  noMine: 'Not in the note now',
+  taken: (n, total) => `${n.toLocaleString()} of ${total.toLocaleString()} to bring back`,
+};
+
+export const bringBackLabel = (n: number) => (n ? `Bring back ${plural(n, 'place')}` : 'Bring back');
+
+export const BRING_BACK_STALE = 'The note changed while you were choosing, so nothing was brought back.';
+
+/** What is said once `n` places of the note at `path` were brought back from the version made at `time`. */
+export const broughtBack = (n: number, path: string, time: number, now: number) =>
+  `Brought back ${plural(n, 'place')} in “${noteName(path)}” from the version of ${momentLabel(time, now).replace(/^on /, '')}.`;
+
 /** A failed read of the history, for the screens that only read it. A pack that is gone costs the versions in it, and stops nothing else. */
 export function historyFailure(e: unknown): string {
   if (/^Remote pack \S+ is missing/.test(errorText(e))) {
@@ -80,6 +101,9 @@ export function stepSummary(c: Record<Step['kind'], number>, done = false): stri
   if (!said.length) return done ? 'Nothing was changed.' : 'Nothing needs to change: it already matches that time.';
   return `${said.length > 1 ? `${said.slice(0, -1).join(', ')} and ${said.at(-1)}` : said[0]}.`;
 }
+
+/** A note by its name alone, another file with its extension. */
+export const noteName = (path: string) => (ext(path) === 'md' ? fileName(path).slice(0, -3) : fileName(path));
 
 export const scopeName = (folder: string) => (folder ? `“${folder.replace(/\/+$/, '')}”` : 'the whole vault');
 
@@ -488,6 +512,11 @@ export function matchesQuery(query: string): (path: string) => boolean {
   };
 }
 
+/** What the filter shows when it was filled in with a folder: until something else is typed, exactly what is in that folder. */
+export const folderQuery = (folder: string) => (folder ? `${folder}/` : '');
+export const matchesFolderQuery = (query: string, folder: string) =>
+  folder && query === folderQuery(folder) ? (path: string) => isInside(folder, path) : matchesQuery(query);
+
 const TEXT = new Set(['md', 'markdown', 'txt', 'canvas', 'base', 'json', 'css', 'js', 'ts', 'csv', 'tsv', 'html', 'htm', 'xml', 'svg', 'yaml', 'yml', 'tex', 'org', 'rst', 'toml', 'ini', 'log']);
 
 /** Versions worth downloading to count their changed lines: text by name, and small enough to compare. */
@@ -503,7 +532,8 @@ export function lineChanges(older: Uint8Array, newer: Uint8Array): { added: numb
   return { added, removed };
 }
 
-export type DiffLine = { kind: 'same' | 'added' | 'removed'; text: string } | { kind: 'gap'; lines: number };
+/** `partner` is the place in the list of the line a changed one is compared with word by word, when it has one. */
+export type DiffLine = { kind: 'same' | 'added' | 'removed'; text: string; partner?: number } | { kind: 'gap'; lines: number };
 
 /**
  * The lines to show for `regions`: every changed line, removed before added, with up to `context` shared lines
@@ -511,23 +541,31 @@ export type DiffLine = { kind: 'same' | 'added' | 'removed'; text: string } | { 
  */
 export function diffLines(regions: DiffRegion[], context: number): DiffLine[] {
   const out: DiffLine[] = [];
-  const line = (kind: 'same' | 'added' | 'removed') => (l: string) => out.push({ kind, text: l.replace(/\r?\n$/, '') });
+  const line = (kind: 'same' | 'added' | 'removed', l: string, partner?: number) =>
+    out.push({ kind, text: l.replace(/\r?\n$/, ''), ...(partner !== undefined && { partner }) });
+  const same = (l: string) => line('same', l);
   regions.forEach((r, i) => {
     if (r.kind === 'change') {
-      r.a.forEach(line('removed'));
-      r.b.forEach(line('added'));
+      const removedAt = out.length;
+      const addedAt = removedAt + r.a.length;
+      const partners = new Map<number, number>();
+      pairLines(r.a, r.b).forEach((j, k) => {
+        if (j >= 0) partners.set(removedAt + k, addedAt + j).set(addedAt + j, removedAt + k);
+      });
+      for (const l of r.a) line('removed', l, partners.get(out.length));
+      for (const l of r.b) line('added', l, partners.get(out.length));
       return;
     }
     const n = r.lines.length;
     const head = i > 0 ? context : 0;
     const tail = i < regions.length - 1 ? context : 0;
     if (head + tail >= n) {
-      r.lines.forEach(line('same'));
+      r.lines.forEach(same);
       return;
     }
-    r.lines.slice(0, head).forEach(line('same'));
+    r.lines.slice(0, head).forEach(same);
     out.push({ kind: 'gap', lines: n - head - tail });
-    r.lines.slice(n - tail).forEach(line('same'));
+    r.lines.slice(n - tail).forEach(same);
   });
   return out;
 }

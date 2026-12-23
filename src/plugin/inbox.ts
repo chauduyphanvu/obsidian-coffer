@@ -7,13 +7,13 @@ import type { SuggestedFile, Suggestion } from '../core/suggest.ts';
 import { errorText } from '../core/text.ts';
 import type CofferPlugin from './main.ts';
 import { sharePolicy } from './members.ts';
-import { ChangePicker } from './resolve.ts';
+import { ChangePicker, pickerKeys, saveTip } from './resolve.ts';
 import { momentLabel } from './restore.ts';
 import { labelOf, type Share } from './settings.ts';
 import { MAX_COMPARE_BYTES, asText, type Snapshot } from './status.ts';
 import { filesLine, isRefused, moreWaitingText, movedTo, refusedText, reviewSuggested, reviewText, sentText, suggestable, type Review } from './suggestions.ts';
 import { showDiff, showWhole } from './timemachine.ts';
-import { button, buttonRow, message } from './ui.ts';
+import { button, buttonRow, keepPlace, keyOf, message, rowOf } from './ui.ts';
 
 /** A read member's changes to `share`, sent to its owner as one suggestion. */
 export class SendSuggestionModal extends Modal {
@@ -45,6 +45,10 @@ export class SendSuggestionModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     const owner = this.owner();
@@ -71,7 +75,7 @@ export class SendSuggestionModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
-    button(row, this.busy ? 'Sending…' : 'Send suggestion', () => this.send(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Sending…' : 'Send suggestion', () => this.send(), 'cta', 'send').setDisabled(this.busy);
   }
 
   private async send(): Promise<void> {
@@ -132,6 +136,11 @@ export class SuggestionsModal extends Modal {
 
   onOpen(): void {
     this.modalEl.addClass('coffer-modal', 'coffer-past', 'coffer-resolve');
+    pickerKeys(
+      this,
+      () => (this.view === 'file' && !this.busy && !this.stale ? this.picker : undefined),
+      () => !this.plugin.receivesOnly(this.share) && this.accept(),
+    );
     void this.load();
   }
 
@@ -155,6 +164,10 @@ export class SuggestionsModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     if (this.view === 'list') this.listView(c);
@@ -181,12 +194,14 @@ export class SuggestionsModal extends Modal {
       if (s) {
         const name = w.name ?? 'A member';
         const r = list.createEl('button', { cls: 'coffer-row' });
+        keyOf(r, `suggestion ${s.key}`);
         r.createDiv({ cls: 'coffer-row-title', text: name });
         r.createDiv({ cls: 'coffer-row-sub', text: `${momentLabel(s.time, now)} · ${filesLine(s)}` });
         r.addEventListener('click', () => this.openOne(s, name));
         continue;
       }
       const r = list.createDiv({ cls: 'coffer-row coffer-suggestion-bad' });
+      rowOf(r, w.key);
       r.createDiv({ cls: 'coffer-row-title', text: 'A suggestion that can not be opened' });
       r.createDiv({ cls: 'coffer-row-sub', text: 'From someone who is not a member now, or damaged in storage.' });
       button(buttonRow(r), 'Dismiss', () => this.dismiss(w.key)).setDisabled(this.busy || locked);
@@ -231,6 +246,7 @@ export class SuggestionsModal extends Modal {
     const list = c.createDiv({ cls: 'coffer-list' });
     for (const f of s.files) {
       const r = list.createEl('button', { cls: 'coffer-row' });
+      keyOf(r, `file ${f.path}`);
       r.createDiv({ cls: 'coffer-row-title', text: f.path });
       const refused = this.refused.get(f.path);
       if (refused) r.createDiv({ cls: 'coffer-row-sub', text: `Can not be taken in. ${refused}` });
@@ -321,13 +337,16 @@ export class SuggestionsModal extends Modal {
     const { intro, accept } = reviewText(r, { name, file: fileName(this.at), moved: this.moved });
     c.createEl('p', { cls: 'coffer-intro', text: intro });
     this.showReview(c, r);
-    message(c, this.error);
+    // Choosing change by change keeps its buttons in reach however long the change is.
+    const foot = r.kind === 'choose' ? c.createDiv({ cls: 'coffer-foot' }) : c;
+    if (!this.stale) this.picker?.controls(foot);
+    message(foot, this.error);
     if (this.stale) {
-      message(c, this.stale);
-      button(buttonRow(c), 'Compare again', () => void this.openFile(f), 'cta');
+      message(foot, this.stale);
+      button(buttonRow(foot), 'Compare again', () => void this.openFile(f), 'cta');
       return;
     }
-    const row = buttonRow(c);
+    const row = buttonRow(foot);
     button(row, 'Back', () => this.go('one')).setDisabled(this.busy);
     if (r.kind === 'same') {
       button(row, 'Done', () => this.settle(), 'cta').setDisabled(this.busy || locked);
@@ -336,7 +355,8 @@ export class SuggestionsModal extends Modal {
     button(row, 'Leave it out', () => this.settle()).setDisabled(this.busy || locked);
     if (accept) {
       const waiting = !!this.picker && this.picker.left > 0;
-      button(row, this.busy ? 'Saving…' : accept, () => this.accept(), 'cta').setDisabled(this.busy || locked || waiting);
+      const b = button(row, this.busy ? 'Saving…' : accept, () => this.accept(), 'cta', 'accept').setDisabled(this.busy || locked || waiting);
+      if (this.picker) b.setTooltip(saveTip(accept));
     }
   }
 

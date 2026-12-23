@@ -2,12 +2,14 @@ Short answers to "how do I…". Each recipe says what to run and points to the p
 
 ## Get something back
 
+Not sure which of these fits? Run **Get something back…** and say what happened.
+
 ### Get back text I deleted from a note
 
 1. Open the note.
-2. Run **Show version history of the current file**.
+2. Run **Show version history of the current file**, or right-click the note and choose **Version history in Coffer**.
 3. Pick a version from before the deletion. Coffer shows what changed in it.
-4. Restore it, or copy the lines you need back into the note.
+4. Use **Choose what to bring back…** to take only the lines you want: at each place that differs, keep the note as it is now, take the version's lines, or keep both. To put the whole version back, choose **Restore this version**.
 
 Coffer keeps every version for 1 day, hourly versions for 1 week, and daily versions for 30 days. See [[History and restore]].
 
@@ -20,7 +22,7 @@ Run **Restore deleted files** and pick the file.
 Use this when a bulk rename went wrong, or a plugin rewrote many notes.
 
 1. Run **Show recent changes**.
-2. Find the change and choose **Undo**.
+2. Find the change and choose **Undo**. What one device sent together is one change in the list. **Leave out this device's changes** makes it easier to find one from another device.
 
 Coffer reverses only that change. Notes you edited afterward keep those edits. If a file cannot be undone safely, Coffer leaves it as it is and tells you which one.
 

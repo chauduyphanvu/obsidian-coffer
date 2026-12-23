@@ -27,19 +27,22 @@ import {
 } from './members.ts';
 import { labelOf, providerOf, type Share } from './settings.ts';
 import { confirmStopSharing, inviteWarning, policyBox } from './sharing.ts';
-import { button, buttonRow, choice, field, message } from './ui.ts';
+import { button, buttonRow, choice, field, guideLink, keepPlace, message, returnThrough, rowOf, type Box } from './ui.ts';
 
-/** Fields for storage keys of `share`'s kind, filling `k` as they are typed. `what` comes before each label, like "Read-only". */
-function keyFields(c: HTMLElement, share: Share, k: KeySet, what = ''): void {
+/** Fields for storage keys of `share`'s kind, filling `k` as they are typed. `what` comes before each label, like "Read-only". Returns their boxes. */
+function keyFields(c: HTMLElement, share: Share, k: KeySet, what = ''): Box[] {
   const label = (text: string) => (what ? `${what} ${text.charAt(0).toLowerCase()}${text.slice(1)}` : text);
   if (share.storageType === 'webdav') {
-    field(c, label('User name'), { value: k.user }, (v) => (k.user = v));
-    field(c, label('Password'), { value: k.password, password: true }, (v) => (k.password = v));
-    return;
+    return [
+      field(c, label('User name'), { value: k.user }, (v) => (k.user = v)),
+      field(c, label('Password'), { value: k.password, password: true }, (v) => (k.password = v)),
+    ];
   }
   const b2 = providerOf(share) === 'b2';
-  field(c, label(b2 ? 'Key ID' : 'Access key ID'), { value: k.access }, (v) => (k.access = v));
-  field(c, label(b2 ? 'Application key' : 'Secret access key'), { value: k.secret, password: true }, (v) => (k.secret = v));
+  return [
+    field(c, label(b2 ? 'Key ID' : 'Access key ID'), { value: k.access }, (v) => (k.access = v)),
+    field(c, label(b2 ? 'Application key' : 'Secret access key'), { value: k.secret, password: true }, (v) => (k.secret = v)),
+  ];
 }
 
 /** Two to four options side by side, the chosen one marked. */
@@ -131,6 +134,10 @@ export class MembersModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     this.contentEl.empty();
     ({
       list: () => this.listView(),
@@ -163,6 +170,7 @@ export class MembersModal extends Modal {
     const list = c.createDiv({ cls: 'coffer-members' });
     for (const m of this.members ?? []) {
       const row = list.createDiv({ cls: 'coffer-device' });
+      rowOf(row, m.id);
       const text = row.createDiv({ cls: 'coffer-device-text' });
       const name = text.createDiv({ cls: 'coffer-device-name', text: m.name });
       name.createSpan({ cls: 'coffer-device-tag', text: roleLabel(m.role, !!m.follow, !!m.suggest, !!m.capture) });
@@ -172,7 +180,7 @@ export class MembersModal extends Modal {
         const b = button(row, on ? 'Adds straight to the folder' : 'You look first', async () => {
           await this.plugin.setAutoAccept(this.share, m.id, !on);
           this.render();
-        });
+        }, 'plain', 'take in');
         b.setTooltip(on ? 'New notes it sends are added to the folder as they arrive, beside a file of the same name and never over it. Tap to look at each one first.' : 'What it sends waits for you to take in or leave out. Tap to have new notes added to the folder as they arrive.');
         b.setDisabled(this.busy);
       }
@@ -204,6 +212,7 @@ export class MembersModal extends Modal {
       this.link = '';
       this.go('follow');
     }).disabled = this.busy;
+    guideLink(c, 'How shared folders work', 'shared-folders');
     button(buttonRow(c), 'Close', () => this.close());
   }
 
@@ -222,7 +231,7 @@ export class MembersModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Back', () => this.go('list')).setDisabled(this.busy);
-    button(row, this.busy ? 'Checking the address…' : 'Check and make the link', () => this.makeFollowLink(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Checking the address…' : 'Check and make the link', () => this.makeFollowLink(), 'cta', 'follow link').setDisabled(this.busy);
   }
 
   private async makeFollowLink(): Promise<void> {
@@ -300,7 +309,7 @@ export class MembersModal extends Modal {
           'Make a key at your storage provider that can only add files to the inbox of this folder, and enter it here. What it sends waits for you to look at, unless you set it to be added straight away.',
       });
       policyBox(c, sharePolicy(this.share, 'inboxOnly'));
-      keyFields(c, this.share, this.read, 'Send-only');
+      returnThrough(keyFields(c, this.share, this.read, 'Send-only'), () => this.makeInvite());
     } else {
       pick(c, 'The invite works for', INVITE_DAYS.map((d): [number, string] => [d, d === 1 ? '1 day' : `${d} days`]), this.days, (v) => {
         this.days = v;
@@ -317,7 +326,7 @@ export class MembersModal extends Modal {
           : 'Make a key at your storage provider that can only read this folder, and enter it here. The invite carries that key, and their devices only receive changes.',
       });
       policyBox(c, sharePolicy(this.share, this.suggest ? 'readAndInbox' : 'readOnly'));
-      keyFields(c, this.share, this.read, this.suggest ? 'Their' : 'Read-only');
+      returnThrough(keyFields(c, this.share, this.read, this.suggest ? 'Their' : 'Read-only'), () => this.makeInvite());
     } else {
       c.createEl('p', { cls: 'coffer-hint', text: 'The invite carries the storage keys this device uses. Their device can send changes once your device confirms it, which it does at its next sync.' });
       inviteWarning(c, this.plugin, this.share);
@@ -326,10 +335,11 @@ export class MembersModal extends Modal {
     const row = buttonRow(c);
     button(row, 'Back', () => this.go('list')).setDisabled(this.busy);
     const make = this.capture ? 'Make the key' : 'Make the link';
-    button(row, this.busy ? (this.capture ? 'Making the key…' : 'Making the link…') : make, () => this.makeInvite(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? (this.capture ? 'Making the key…' : 'Making the link…') : make, () => this.makeInvite(), 'cta', 'invite').setDisabled(this.busy);
   }
 
   private async makeInvite(): Promise<void> {
+    if (this.busy) return;
     const name = this.name.trim();
     const own = keysOf(this.share, (n) => this.plugin.secret(n));
     this.error = !name ? (this.capture ? 'Give the key a name, such as what will use it.' : 'Enter their name.') : this.role !== 'read' ? '' : readKeyProblem(this.share.storageType, this.read, own, this.suggest, this.capture);
@@ -408,7 +418,7 @@ export class MembersModal extends Modal {
     button(row, 'Back', () => this.go('list'));
     button(row, this.ownerLink || this.error ? 'Copy link' : 'Preparing…', async () => {
       if (await copy(this.ownerLink, 'Link copied. It asks for this folder’s passphrase.')) this.go('list');
-    }, 'cta').setDisabled(!this.ownerLink);
+    }, 'cta', 'owner link').setDisabled(!this.ownerLink);
   }
 
   private removeView(): void {
@@ -437,7 +447,7 @@ export class MembersModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.go('list')).setDisabled(this.busy);
-    button(row, this.busy ? 'Removing…' : 'Remove', () => this.remove(m), 'warning').setDisabled(this.busy);
+    button(row, this.busy ? 'Removing…' : 'Remove', () => this.remove(m), 'warning', 'remove').setDisabled(this.busy);
   }
 
   private async remove(m: MemberStatus): Promise<void> {
@@ -542,6 +552,10 @@ export class RekeyModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     this.setTitle(`New storage keys for “${labelOf(this.share)}”`);
@@ -569,6 +583,7 @@ export class RekeyModal extends Modal {
       return;
     }
     policyBox(c, sharePolicy(this.share, 'readWrite'));
+    // Return does nothing in these boxes: keys handed out can not be taken back, so only the button does it.
     keyFields(c, this.share, this.write, 'New');
     if (this.readers?.length) {
       c.createEl('p', { cls: 'coffer-intro', text: rekeyReadersNote(this.readers) });
@@ -583,7 +598,7 @@ export class RekeyModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
-    button(row, this.busy ? 'Checking the keys…' : 'Check and hand out', () => this.run(), 'cta').setDisabled(this.busy || this.readers === undefined);
+    button(row, this.busy ? 'Checking the keys…' : 'Check and hand out', () => this.run(), 'cta', 'hand out').setDisabled(this.busy || this.readers === undefined);
   }
 
   private async run(): Promise<void> {
@@ -632,6 +647,10 @@ export class ChangeKeysModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     const s = this.share;
     c.empty();
@@ -642,14 +661,15 @@ export class ChangeKeysModal extends Modal {
         'For when the keys for this folder’s storage changed at your provider. This changes them on this device only. ' +
         `They are saved once they reach this folder’s storage${s.readOnly ? '' : ' and may write there'}.`,
     });
-    keyFields(c, s, this.keys);
+    returnThrough(keyFields(c, s, this.keys), () => this.save());
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
-    button(row, this.busy ? 'Checking…' : 'Check and save', () => this.save(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Checking…' : 'Check and save', () => this.save(), 'cta', 'save').setDisabled(this.busy);
   }
 
   private async save(): Promise<void> {
+    if (this.busy) return;
     this.error = keysProblem(this.share.storageType, this.keys);
     if (this.error) return this.render();
     this.busy = true;
@@ -730,6 +750,10 @@ export class RemoveUnverifiedModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     this.setTitle('Remove changes that were not signed by a member?');
@@ -744,7 +768,7 @@ export class RemoveUnverifiedModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
-    button(row, this.busy ? 'Removing…' : 'Remove them', () => this.run(), 'warning').setDisabled(this.busy);
+    button(row, this.busy ? 'Removing…' : 'Remove them', () => this.run(), 'warning', 'remove').setDisabled(this.busy);
   }
 
   private async run(): Promise<void> {

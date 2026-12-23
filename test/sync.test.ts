@@ -1069,6 +1069,48 @@ test('deletions nobody confirmed still count in full, beside confirmed ones and 
   assert.equal((await b.sync(true)).deletedLocal, 26);
 });
 
+test('a refused sync names the files it would have deleted, as this device spells them, with the commit that deleted each where it was just read', async () => {
+  const { a, b, c, clock } = await thirty();
+  const spelled = 'Tiếng Việt.md'.normalize('NFD');
+  a.fs.put(spelled, 'x\n');
+  await a.sync();
+  await b.sync();
+  const vi = spelled.normalize('NFC');
+  const f = b.fs.files.get(vi)!;
+  b.fs.files.delete(vi);
+  b.fs.files.set(spelled, f); // kept under the other form, as macOS may
+  await b.sync();
+  await c.sync();
+
+  for (const p of [...names(0, 15), spelled]) a.fs.files.delete(p);
+  clock.now += 60_000;
+  await a.sync(true);
+  clock.now += 60_000;
+  for (const p of names(15, 20)) c.fs.files.delete(p);
+  await c.sync(true);
+  const paused = await b.sync().then(() => assert.fail('expected a refusal'), (x: unknown) => x);
+  assert.ok(paused instanceof SafetyError);
+  assert.deepEqual([paused.localDeletes, paused.remoteDeletes, paused.files.there], [21, 0, []]);
+  assert.deepEqual(paused.files.here.map((x) => x.path).sort(), [...names(0, 20), spelled].sort());
+  const by = new Map(paused.files.here.map((x) => [x.path, x.by && [x.by.device, x.by.time]]));
+  assert.deepEqual([by.get('n3.md'), by.get(spelled), by.get('n17.md')], [['A', clock.now - 60_000], ['A', clock.now - 60_000], ['C', clock.now]]);
+
+  const again = await b.sync().then(() => assert.fail('expected a refusal'), (x: unknown) => x);
+  assert.deepEqual((again as SafetyError).files, paused.files, 'the same after another try');
+  b.restart();
+  const later = await b.sync().then(() => assert.fail('expected a refusal'), (x: unknown) => x);
+  assert.deepEqual((later as SafetyError).files, paused.files, 'and after the app was started again, which reads the commits anew');
+});
+
+test('a refused sync names what it would have deleted from storage, without the deletions the user confirmed', async () => {
+  const { a } = await thirty();
+  for (const p of names(0, 21)) a.fs.files.delete(p);
+  const e = await a.engine.sync({ allowDeletes: names(0, 5) }).then(() => assert.fail('expected a refusal'), (x: unknown) => x);
+  assert.ok(e instanceof SafetyError);
+  assert.deepEqual([e.files.here, [...e.files.there].sort()], [[], names(5, 21).sort()]);
+  assert.deepEqual(new SafetyError(0, 106).files, { here: [], there: [] });
+});
+
 test('only deletions the sync finds and was told of are marked, in a commit of their own', async () => {
   const { a, b } = await thirty();
   for (const p of names(0, 20)) a.fs.files.delete(p);

@@ -462,6 +462,15 @@ export function planRestore(current: Map<string, Entry>, target: Map<string, Ent
 /** Commits of one device this close together, with nothing from another device between them, were sent together. */
 export const OPERATION_GAP = 60_000;
 
+/**
+ * Whether commit `c` was sent together with `edge`, the one next to it in the log. Undefined for one that only moved
+ * stored data or changed the members: that is looked past, to the commit behind it.
+ */
+export function sentTogether(edge: Moment, c: Moment & { moved?: boolean; members?: unknown }): boolean | undefined {
+  if (c.moved || c.members) return undefined;
+  return edge.device === c.device && edge.signer === c.signer && Math.abs(edge.time - c.time) <= OPERATION_GAP;
+}
+
 /** What an operation did to one file: what it was just before (null: not there) and right after. */
 export interface OperationChange {
   path: string;
@@ -483,28 +492,27 @@ const same = (a: Entry | null, b: Entry | null) => (a && b ? sameContent(a, b) :
 
 /**
  * The operation commit `seq` belongs to: that commit and its device's commits around it, each within `OPERATION_GAP`
- * of the next, up to the first commit of another device. Nothing is thinned: every commit the log holds counts,
- * though the data of an old version may be gone.
+ * of the next, up to the first commit of another device (`sentTogether`). Nothing is thinned: every commit the log
+ * holds counts, though the data of an old version may be gone.
  */
 export async function operationAt(repo: Repo, lastSeq: number, cfg: SyncConfig, seq: number): Promise<Operation> {
   if (!Number.isInteger(seq) || seq < 1 || seq > lastSeq) throw new Error(`There is no change with the number ${seq}`);
   const reads = new Reads(repo, cfg);
   const at = await reads.get(seq);
   if (at.moved) throw new Error(`Number ${seq} only moved stored data or changed the members: it changed no file`);
-  const joins = (a: Commit, b: Commit) => a.device === b.device && a.signer === b.signer && Math.abs(a.time - b.time) <= OPERATION_GAP;
   const snaps = (await repo.snapshots()).filter((s) => s.seq <= lastSeq);
   const commits = [at];
   const back = new Backward(reads, snaps, seq - 1);
   for (let c: Commit | undefined; (c = await back.next()); ) {
-    if (c.moved) continue;
-    if (!joins(c, commits[0])) break;
-    commits.unshift(c);
+    const together = sentTogether(commits[0], c);
+    if (together === false) break;
+    if (together) commits.unshift(c);
   }
   const fwd = new Forward(reads, seq + 1, lastSeq);
   for (let c: Commit | undefined; (c = await fwd.next()); ) {
-    if (c.moved) continue;
-    if (!joins(commits.at(-1)!, c)) break;
-    commits.push(c);
+    const together = sentTogether(commits.at(-1)!, c);
+    if (together === false) break;
+    if (together) commits.push(c);
   }
   const after = new Map<string, Entry | null>();
   for (const c of commits) for (const { path, entry } of c.changes) after.set(path, entry);

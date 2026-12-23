@@ -78,6 +78,8 @@ export interface EngineOptions {
   keep?: (key: string, entry: Entry, here: boolean) => boolean;
   now?: () => number;
   log?: (message: string) => void;
+  /** Storage holds another vault than the one the saved state is of: whatever was noted of that one by its commits' numbers is of no use. */
+  onOtherVault?: () => void;
   onProgress?: (progress: { phase: 'upload' | 'download'; done: number; total: number }) => void;
 }
 
@@ -176,6 +178,8 @@ export interface Arrival {
   signer?: string;
   name?: string;
   paths: string[];
+  /** Those of `paths` it deleted, when there are any. */
+  deleted?: string[];
 }
 
 /** What sending a suggestion (`SyncEngine.sendSuggestion`) did with each file it was asked to send. */
@@ -329,20 +333,30 @@ export type GcResult = GcCounts & (
   | { missing?: undefined; missingEarlier?: undefined }
 );
 
+/** The files a refused sync would have deleted (`SafetyError`), by their path as this device spells it. */
+export interface RefusedDeletes {
+  /** On this device, since they are gone from storage. `by` is the commit that deleted one, where it came in since the last sync that finished. */
+  here: { path: string; by?: Arrival }[];
+  /** In storage, since they are gone from this device. */
+  there: string[];
+}
+
 /**
- * Thrown instead of syncing when a sync would delete a suspiciously large share of the vault. The counts
- * leave out deletions the user confirmed.
+ * Thrown instead of syncing when a sync would delete a suspiciously large share of the vault. The counts, and the
+ * files, leave out deletions the user confirmed.
  */
 export class SafetyError extends Error {
   readonly localDeletes: number;
   readonly remoteDeletes: number;
-  constructor(localDeletes: number, remoteDeletes: number) {
+  readonly files: RefusedDeletes;
+  constructor(localDeletes: number, remoteDeletes: number, files: RefusedDeletes = { here: [], there: [] }) {
     super(
       `Refusing to sync: it would delete ${localDeletes} local and ${remoteDeletes} remote files. ` +
         'If that is intended, run a forced sync.',
     );
     this.localDeletes = localDeletes;
     this.remoteDeletes = remoteDeletes;
+    this.files = files;
   }
 }
 
@@ -581,6 +595,8 @@ export class SyncEngine {
   private syncing = false;
   /** The state has changes not yet saved. */
   private unsaved = false;
+  /** The newest commit the saved state knows of. */
+  private savedSeq = 0;
   /** A shared folder with members: its checks and signatures. */
   private book?: MemberBook;
   /** Member shares: storage holds a change no member who may write made, so syncing stops until that changes. */
@@ -651,13 +667,16 @@ export class SyncEngine {
   }
 
   private async load(): Promise<void> {
+    const saved = this.st ?? (await this.savedState());
     if (!this.repo) {
       const { readOnly, kdfIterations, chunk } = this.cfg;
       if (this.o.member) this.repo = await this.openMember();
       else {
-        // A device that only reads never creates the vault: the key it would make is not worth deriving.
+        // Storage without the vault this device synced there was emptied, or is another place than the one meant: only a
+        // device that has synced none starts one. One that only reads never does: the key it would make is not worth deriving.
+        const create = readOnly ? { kdfIterations: 1, chunk } : saved.vaultId ? undefined : { kdfIterations, chunk };
         const open = (passphrase: string) =>
-          Repo.open(readOnly ? readOnlyStore(this.o.store) : this.o.store, passphrase, { kdfIterations: readOnly ? 1 : kdfIterations, chunk }).catch((e: unknown) => {
+          Repo.open(readOnly ? readOnlyStore(this.o.store) : this.o.store, passphrase, create).catch((e: unknown) => {
             // Only creating vault.json writes while opening.
             throw e instanceof ReadOnlyError ? new NoVaultError() : e;
           });
@@ -676,25 +695,31 @@ export class SyncEngine {
       this.headerSeen = this.now();
     }
     if (!this.st) {
-      const saved = await this.o.stateStore.load();
-      let st: LocalState;
-      try {
-        st = LocalState.parse(saved);
-      } catch (e) {
-        // Damaged, as by a save cut short: carried on from storage as it is, as `acceptStorage` does, which deletes nothing.
-        this.log(`This device's sync state could not be read (${errorText(e)}); carrying on from storage as it is`);
-        st = new LocalState();
-        this.unsaved = true;
-      }
-      if (st.vaultId !== this.repo.id) {
+      if (saved.vaultId !== this.repo.id) {
         // A different remote vault than last time: nothing recorded about the old one applies.
-        if (st.vaultId) this.log('Remote vault changed; starting from a clean local state');
+        if (saved.vaultId) {
+          this.log('Remote vault changed; starting from a clean local state');
+          this.o.onOtherVault?.();
+        }
         this.st = new LocalState();
         this.st.vaultId = this.repo.id;
-      } else this.st = st;
+      } else this.st = saved;
+      this.savedSeq = this.st.lastSeq;
       this.book?.accept(this.st.members.at(-1));
     }
     if (this.st.line && this.repo.line?.id !== this.st.line.id) this.repo = this.repo.onLine(this.st.line);
+  }
+
+  private async savedState(): Promise<LocalState> {
+    const saved = await this.o.stateStore.load();
+    try {
+      return LocalState.parse(saved);
+    } catch (e) {
+      // Damaged, as by a save cut short: carried on from storage as it is, as `acceptStorage` does, which deletes nothing.
+      this.log(`This device's sync state could not be read (${errorText(e)}); carrying on from storage as it is`);
+      this.unsaved = true;
+      return new LocalState();
+    }
   }
 
   /**
@@ -720,6 +745,7 @@ export class SyncEngine {
     if (this.book?.dirty) await this.savePosition();
     if (!this.unsaved || this.adopted?.st === this.st) return;
     await this.o.stateStore.save(this.st!.serialize());
+    this.savedSeq = this.st!.lastSeq;
     this.unsaved = false;
   }
 
@@ -868,7 +894,7 @@ export class SyncEngine {
       // hourly a third read in the same round trip checks that this device's newest commit is still there.
       // Nor from storage deleted under it: hourly, though not at start, which opening just did, a fourth
       // checks that the vault's key file is still there.
-      const checkHead = this.headDue(st);
+      const checkHead = this.gone || this.headDue(st);
       const checkHeader = this.gone || (checkHead && this.now() - this.headerSeen >= HEAD_CHECK_EVERY);
       // On a branch, with the head check: that the branch is still open. Its last commit says so too (`Commit.closed`),
       // but a device away for long finds a closed branch's commits removed.
@@ -926,7 +952,16 @@ export class SyncEngine {
 
   private arrive(c: Commit, st: LocalState): void {
     const name = c.signer ? MemberBook.before(st.members, c.seq)?.members.find((m) => m.id === c.signer)?.name : undefined;
-    this.arrived.push({ seq: c.seq, time: c.time, device: c.device, ...(c.signer && { signer: c.signer }), ...(name !== undefined && { name }), paths: c.changes.map((ch) => ch.path) });
+    const deleted = c.changes.filter((ch) => !ch.entry).map((ch) => ch.path);
+    this.arrived.push({
+      seq: c.seq,
+      time: c.time,
+      device: c.device,
+      ...(c.signer && { signer: c.signer }),
+      ...(name !== undefined && { name }),
+      paths: c.changes.map((ch) => ch.path),
+      ...(deleted.length && { deleted }),
+    });
     if (this.arrived.length > MAX_ARRIVALS) this.arrived.splice(0, this.arrived.length - MAX_ARRIVALS);
   }
 
@@ -1199,7 +1234,35 @@ export class SyncEngine {
    * that one has finished. See `SyncOptions`.
    */
   sync(opts: SyncOptions = {}): Promise<SyncResult> {
-    return this.exclusive(() => this.syncHeld(opts));
+    return this.exclusive(async () => {
+      try {
+        return await this.syncHeld(opts);
+      } catch (e) {
+        if (!(await this.replaced(e))) throw e;
+        return this.syncHeld(opts);
+      }
+    });
+  }
+
+  /**
+   * Whether a sync failed with `e` because storage holds another vault by now than the one this engine opened, as when
+   * another device started again after storage was emptied. What was opened is then dropped: the next try opens the vault
+   * that is there, as after a restart, where nothing recorded about the old one applies (`load`).
+   */
+  private async replaced(e: unknown): Promise<boolean> {
+    if (!this.repo || this.book || !(e instanceof HistoryError || e instanceof BranchClosedError || /failed authentication/.test(errorText(e)))) return false;
+    const header = await Repo.header(this.repo.objects).catch(() => null);
+    if (!header || header.id === this.repo.id) return false;
+    this.repo = undefined;
+    this.st = undefined;
+    this.known = undefined;
+    this.recheck = new Set();
+    this.unplanned = false;
+    this.unsaved = false;
+    this.arrived = [];
+    this.headSeen = -Infinity;
+    this.gone = false;
+    return true;
   }
 
   private async syncHeld(opts: SyncOptions): Promise<SyncResult> {
@@ -1234,8 +1297,10 @@ export class SyncEngine {
       if (!again && !res.errors.length && st.unsettled) {
         st.unsettled = 0;
         this.unsaved = true;
-        await this.save();
       }
+      // Files that stay in storage change nothing here, yet once storage is gone only the state can say that it held them.
+      if (st.lastSeq !== this.savedSeq && (res.deferred.length || res.tooLarge.length)) this.unsaved = true;
+      await this.save();
       if (!again) {
         this.known = run.known;
         this.recheck = new Set([...res.errors.map((e) => e.path), ...run.unsettled]);
@@ -1312,7 +1377,7 @@ export class SyncEngine {
 
     if (nothingToDo(p)) return false;
     if (this.o.sendOnly) this.sendAgain(p, v.local, st, run);
-    this.checkDeletes(p, st, run);
+    this.checkDeletes(p, st, run, v.local);
     const unsent = await this.keepLocal(p, run, res);
 
     const noBaseByName = new Map<string, number>();
@@ -1538,13 +1603,20 @@ export class SyncEngine {
   }
 
   /** Moves delete and re-create, so net shrinkage is what counts. See `deleteLimit`. */
-  private checkDeletes(p: Plan, st: LocalState, run: Run): void {
+  private checkDeletes(p: Plan, st: LocalState, run: Run, local: Map<string, Local>): void {
     if (run.force) return;
     const limit = deleteLimit(st.synced.size, this.cfg);
-    const here = p.pullDeletes.filter((k) => !st.confirmed.has(k)).length;
+    const here = p.pullDeletes.filter((k) => !st.confirmed.has(k));
     // A device that only reads never deletes in storage: what it deleted comes back (see `keepLocal`).
-    const there = this.readOnly() ? 0 : p.pushDeletes.filter((k) => !run.allow.has(k)).length;
-    if (here - p.pulls.length > limit || there - p.pushes.length > limit) throw new SafetyError(here, there);
+    const there = this.readOnly() ? [] : p.pushDeletes.filter((k) => !run.allow.has(k));
+    if (here.length - p.pulls.length <= limit && there.length - p.pushes.length <= limit) return;
+    // Storage holds none of these now, so the last commit to name one is the one that deleted it.
+    const by = new Map<string, Arrival>();
+    for (const a of this.arrived) for (const path of a.paths) by.set(path, a);
+    throw new SafetyError(here.length, there.length, {
+      here: here.map((k) => ({ path: local.get(k)?.path ?? k, ...(by.has(k) && { by: by.get(k) }) })),
+      there,
+    });
   }
 
   /**
@@ -2185,10 +2257,26 @@ export class SyncEngine {
       if (!before && st.line && !(await this.lineOpen(repo, st.line.id))) throw new BranchClosedError();
       this.checkHead(st, before!, null);
     } catch (e) {
-      await repo.retractCommit(c.seq, hash).catch((x) => this.log(`Could not take back commit ${c.seq}: ${errorText(x)}`));
+      try {
+        await repo.retractCommit(c.seq, hash);
+        if (e instanceof StorageGoneError && !this.book) await this.retractPacks(repo, st);
+      } catch (x) {
+        this.log(`Could not take back commit ${c.seq}: ${errorText(x)}`);
+      }
       throw e;
     }
     return hash;
+  }
+
+  /**
+   * Removes what this sync uploaded for a commit that was taken back because storage was emptied. Left there, it would
+   * read as a damaged vault's (`refuseOrphans`), where nothing can be started again.
+   */
+  private async retractPacks(repo: Repo, st: LocalState): Promise<void> {
+    const kept = new Set<string>();
+    for (const e of st.remote.values()) for (const c of e.chunks) kept.add(c.pack);
+    const sent = new Set([...this.uploaded.values()].map((c) => c.pack));
+    for (const pack of sent) if (!pack.startsWith('@') && !kept.has(pack)) await repo.deletePack(pack);
   }
 
   /** Returns true when another device committed first and some of these changes must be re-planned. */

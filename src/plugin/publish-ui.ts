@@ -5,7 +5,8 @@ import type { RemoteStore } from '../core/types.ts';
 import { changesOf, summaryLines, type Prepared } from '../publish/publish.ts';
 import type CofferPlugin from './main.ts';
 import { siteLink } from './settings.ts';
-import { button, buttonRow, message, paced } from './ui.ts';
+import { publishError } from './status.ts';
+import { SAID, button, buttonRow, keepPlace, message, paced } from './ui.ts';
 
 /** How many names a list shows before it says how many more there are. */
 const SHOWN = 30;
@@ -65,8 +66,12 @@ export class PublishModal extends Modal {
       const { prepared, store } = await this.plugin.prepareSite();
       if (look === this.looks) this.show({ kind: 'preview', prepared, store });
     } catch (e) {
-      if (look === this.looks) this.show({ kind: 'lookFailed', error: errorText(e) });
+      if (look === this.looks) this.show({ kind: 'lookFailed', error: this.why(e) });
     }
+  }
+
+  private why(e: unknown): string {
+    return publishError(errorText(e), this.plugin.settings.site.storageType);
   }
 
   private async publish(prepared: Prepared, store: RemoteStore): Promise<void> {
@@ -77,8 +82,8 @@ export class PublishModal extends Modal {
     try {
       await this.plugin.publishSite(prepared, store, (done, total) => count(`Uploading… ${done.toLocaleString()} of ${total.toLocaleString()}`));
     } catch (e) {
-      const error = errorText(e);
-      if (this.closed) new Notice(`Publishing the website failed: ${error}`, 10_000);
+      const error = this.why(e);
+      if (this.closed) new Notice(`The website was not published. ${error}`, 10_000);
       else this.show({ kind: 'publishFailed', error });
       return;
     }
@@ -87,6 +92,10 @@ export class PublishModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     const s = this.state;
     c.empty();
@@ -108,12 +117,12 @@ export class PublishModal extends Modal {
         this.buttons(c);
         break;
       case 'done':
-        c.createEl('p', { text: 'Published.' });
+        c.createEl('p', { text: 'Published.', attr: { [SAID]: 'status' } });
         this.websiteLink(c);
         this.buttons(c);
         break;
       case 'publishFailed':
-        message(c, `Publishing did not finish: ${s.error}`);
+        message(c, `Publishing did not finish. ${s.error}`);
         c.createEl('p', { text: 'What was uploaded stays; publish again to finish.' });
         this.buttons(c, true);
         break;

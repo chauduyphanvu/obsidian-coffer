@@ -30,6 +30,8 @@ export class Device {
   position = new MemState();
   /** `EngineOptions.keep`, read at every call, so a test can change it. */
   keep?: (key: string, here: boolean) => boolean;
+  /** How often its engines said that storage holds another vault (`EngineOptions.onOtherVault`). */
+  otherVaults = 0;
 
   constructor(name: string, store: RemoteStore, clock: { now: number }, config: Partial<SyncConfig> = {}, keys?: MemberKeys) {
     this.name = name;
@@ -50,6 +52,7 @@ export class Device {
       config: this.config,
       now: () => this.clock.now,
       keep: (key, _entry, here) => this.keep?.(key, here) ?? false,
+      onOtherVault: () => void this.otherVaults++,
       ...(this.keys && { member: { keys: this.keys, position: this.position } }),
     });
   }

@@ -10,7 +10,7 @@ import type { Look } from './main.ts';
 import { MomentPages, PastLinks, changesLabel, dayLabel, deviceLabel, folderTree, historyFailure, matchesQuery, momentLabel, previewVersion, sizeLabel, timeLabel } from './restore.ts';
 import { MAX_COMPARE_BYTES, asText, sameBytes } from './status.ts';
 import { showDiff, showWhole } from './timemachine.ts';
-import { button, buttonRow, drawRows, message } from './ui.ts';
+import { button, buttonRow, drawRows, keepPlace, message, rowOf } from './ui.ts';
 
 export const PAST_VIEW = 'coffer-rewind';
 
@@ -180,7 +180,7 @@ export class PastVaultView extends ItemView {
     } finally {
       if (asked === this.asked) this.filesEl.removeClass('is-loading');
     }
-    this.renderFiles();
+    keepPlace(this.filesEl, () => this.renderFiles());
     if (this.path && this.past?.files.has(this.path)) await this.show(this.path);
     else this.showNothing(this.path ? `“${fileName(this.path)}” was not in the vault at this time.` : 'Choose a file to see it as it was.');
   }
@@ -250,6 +250,7 @@ export class PastVaultView extends ItemView {
     const dir = key.slice(0, -1);
     const box = createEl('details', { cls: 'coffer-rewind-folder' });
     box.dataset.path = key;
+    rowOf(box, key);
     box.createEl('summary', { text: fileName(dir) });
     const inside = box.createDiv({ cls: 'coffer-rewind-inside' });
     box.addEventListener('toggle', () => {
@@ -268,6 +269,7 @@ export class PastVaultView extends ItemView {
   private fileRow(path: string, text: string): HTMLElement {
     const el = createEl('button', { cls: 'coffer-row coffer-rewind-file', text });
     el.dataset.path = path;
+    rowOf(el, path);
     el.toggleClass('is-selected', path === this.path);
     el.addEventListener('click', () => void this.show(path));
     this.rows.set(path, el);
@@ -315,6 +317,14 @@ export class PastVaultView extends ItemView {
 
   /** The file at `path` as it was at the time shown: a note rendered, a picture, other text as it is, or what is known of it. */
   private async show(path: string, comparing = false): Promise<void> {
+    let drawn!: Promise<void>;
+    keepPlace(this.readerEl, () => (drawn = this.draw(path, comparing)));
+    await drawn;
+    // Its buttons came only with the file.
+    keepPlace(this.readerEl, () => {});
+  }
+
+  private async draw(path: string, comparing: boolean): Promise<void> {
     const entry = this.past?.files.get(path);
     if (!entry) return this.showNothing(`“${fileName(path)}” was not in the vault at this time.`);
     const asked = ++this.asked;

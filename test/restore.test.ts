@@ -6,7 +6,10 @@ import { planRestore, tableAt, type CommitSummary } from '../src/core/timeline.t
 import type { Entry } from '../src/core/types.ts';
 import type { VerifyReport } from '../src/core/verify.ts';
 import {
+  BRING_BACK,
   applyRestore,
+  bringBackLabel,
+  broughtBack,
   byDay,
   canRepair,
   changesLabel,
@@ -22,9 +25,11 @@ import {
   diffLines,
   MomentPages,
   PastLinks,
+  folderQuery,
   folderTree,
   keepOut,
   lineChanges,
+  matchesFolderQuery,
   matchesQuery,
   momentLabel,
   placeRestored,
@@ -323,6 +328,26 @@ test('earlier times: a failure for the place chosen before is dropped; one for t
   assert.deepEqual(pages.moments.map((m) => m.seq), [1]);
 });
 
+test('bringing back lines of a version: how many places, on the button and in the notice', () => {
+  const now = new Date(2026, 10, 11, 15).getTime();
+  const at = (day: number) => new Date(2026, 10, day, 14, 2).getTime();
+  assert.deepEqual([0, 1, 2].map(bringBackLabel), ['Bring back', 'Bring back 1 place', 'Bring back 2 places']);
+  assert.equal(BRING_BACK.taken!(2, 5), '2 of 5 to bring back');
+  assert.equal(broughtBack(2, 'Home/Groceries.md', at(10), now), `Brought back 2 places in “Groceries” from the version of yesterday at ${timeLabel(at(10))}.`);
+  assert.match(broughtBack(1, 'style.css', at(2), now), /^Brought back 1 place in “style\.css” from the version of (?!on )\S.*2.* at /);
+});
+
+test('a filter filled in with a folder shows what was in that folder, not every path with its name in it, until something else is typed', () => {
+  const paths = ['Work/a.md', 'Work/2026/b.md', 'Homework/c.md', 'Old/work/d.md', 'Workshop.md'];
+  const shown = (query: string, folder: string) => paths.filter(matchesFolderQuery(query, folder));
+  assert.equal(folderQuery('Work'), 'Work/');
+  assert.deepEqual(shown(folderQuery('Work'), 'Work'), ['Work/a.md', 'Work/2026/b.md']);
+  assert.deepEqual(shown('Work/ b', 'Work'), ['Work/2026/b.md']);
+  assert.deepEqual(shown('', 'Work'), paths, 'emptied, it shows everything');
+  assert.deepEqual([folderQuery(''), ...shown('', '')], ['', ...paths]);
+  assert.ok(matchesFolderQuery(folderQuery('Café'.normalize('NFD')), 'Café'.normalize('NFD'))('Café/x.md'.normalize('NFC')));
+});
+
 test('sizes, filters and which files are worth counting lines for', () => {
   assert.deepEqual([0, 1, 999, 1000, 1500, 9_960, 12_345, 999_999, 1.2e9].map(sizeLabel), ['0 bytes', '1 byte', '999 bytes', '1.0 KB', '1.5 KB', '10 KB', '12 KB', '1.0 MB', '1.2 GB']);
   const path = 'Projects/2026/Plan ý.md';
@@ -364,6 +389,27 @@ test('changes show every changed line with a little shared text around it, and s
   assert.equal(two.filter((l) => l.kind === 'gap').length, 0);
   assert.deepEqual(two.slice(0, 3).map((l) => l.kind), ['same', 'same', 'removed']);
   assert.deepEqual(diffLines(lineDiff('a\r\n', 'b\r\n')!, 3), [{ kind: 'removed', text: 'a' }, { kind: 'added', text: 'b' }]);
+});
+
+test('a changed line says which line it is compared with word by word, by its place in the list', () => {
+  const lines = diffLines(lineDiff('top\nwe leave on Friday\nend\n', 'top\nnew first line\nwe leave on Monday\nend\n')!, 3);
+  assert.deepEqual(lines, [
+    { kind: 'same', text: 'top' },
+    { kind: 'removed', text: 'we leave on Friday', partner: 3 },
+    { kind: 'added', text: 'new first line' },
+    { kind: 'added', text: 'we leave on Monday', partner: 1 },
+    { kind: 'same', text: 'end' },
+  ]);
+  // Places count the gaps and every change before.
+  const long = Array.from({ length: 20 }, (_, i) => `line number ${i}\n`).join('');
+  const later = diffLines(lineDiff(long, long.replace('number 2\n', 'number two\n').replace('number 15\n', 'number fifteen\n'))!, 1);
+  for (const [i, l] of later.entries()) {
+    if (l.kind !== 'added' && l.kind !== 'removed') continue;
+    const other = later[l.partner!];
+    assert.equal(other.kind, l.kind === 'added' ? 'removed' : 'added');
+    assert.equal(other.kind === 'added' || other.kind === 'removed' ? other.partner : undefined, i);
+  }
+  assert.equal(later.filter((l) => l.kind === 'added').length, 2);
 });
 
 test('a version is shown as changes against the file now, or whole, or only as facts', () => {

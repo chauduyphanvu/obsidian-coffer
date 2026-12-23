@@ -5,7 +5,7 @@ import { compileExcludes } from '../src/core/config.ts';
 import { chunkId, createKeys, open, seal, unlockKeys, WrongPassphraseError } from '../src/core/crypto.ts';
 import { merge3, mergeJson } from '../src/core/merge.ts';
 import { packRanges } from '../src/core/packer.ts';
-import { conflictCopyName, conflictOriginal, ext, vaultKey } from '../src/core/paths.ts';
+import { conflictCopyName, conflictMaker, conflictOriginal, deviceInName, ext, vaultKey } from '../src/core/paths.ts';
 import { plural } from '../src/core/text.ts';
 import { checkStore } from '../src/stores/doctor.ts';
 import { uncachedHeaders } from '../src/stores/http.ts';
@@ -241,6 +241,18 @@ test('a conflict copy leads back to the file it was made from', () => {
     assert.equal(conflictOriginal(conflictCopyName(key, 'mobile-103c', at, 3)), key);
   }
   assert.equal(conflictOriginal('plain.md'), 'plain.md');
+});
+
+test("a conflict copy's name says which device made it and when", () => {
+  const at = new Date(2026, 11, 22, 9, 14, 7);
+  assert.deepEqual(conflictMaker(conflictCopyName('a/b.md', 'Vu’s iPhone', at)), { device: 'Vu_s_iPhone', time: at.getTime() });
+  assert.deepEqual(conflictMaker(conflictCopyName('no extension', 'mobile-103c', at, 3)), { device: 'mobile-103c', time: at.getTime() });
+  assert.equal(deviceInName('Vu’s iPhone'), 'Vu_s_iPhone');
+  // A copy of a copy: the last one made it.
+  const twice = conflictCopyName(conflictCopyName('n.md', 'one', new Date(2026, 0, 1)), 'two', at);
+  assert.equal(conflictMaker(twice)?.device, 'two');
+  assert.equal(conflictMaker('plain.md'), undefined);
+  assert.equal(conflictMaker('n (conflict of interest).md'), undefined);
 });
 
 test('a count reads with its noun in the singular only for one', () => {

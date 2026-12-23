@@ -794,6 +794,129 @@ export function hunks(regions: DiffRegion[], context: number): Hunk[] {
   return out;
 }
 
+/** A piece of a changed line; `changed` when the line it is compared with does not have it there. */
+export interface Piece {
+  text: string;
+  changed: boolean;
+}
+
+/** Two lines longer than this together are not compared word by word: a screen asks for it while it draws a row. */
+const MAX_WORDS_CHARS = 20_000;
+const MAX_WORDS = 6000;
+/** How much of the shorter line both must have for the words that differ to say more than the two lines shown whole. */
+const ALIKE = 0.4;
+/** Words looked at in all when every line of a change is held against every other, at most. */
+const MAX_PAIRING = 1_000_000;
+
+/** The words of a line and how often it has each, with the characters they make up, spaces left out. */
+interface Bag {
+  counts: Map<string, number>;
+  size: number;
+}
+
+function bagOf(tokens: string[]): Bag {
+  const counts = new Map<string, number>();
+  let size = 0;
+  for (const t of tokens) {
+    if (isSpace(t)) continue;
+    counts.set(t, (counts.get(t) ?? 0) + 1);
+    size += t.length;
+  }
+  return { counts, size };
+}
+
+/** Characters of the words both have, wherever they are. */
+function inCommon(x: Bag, y: Bag): number {
+  const [few, many] = x.counts.size <= y.counts.size ? [x, y] : [y, x];
+  let out = 0;
+  for (const [t, n] of few.counts) out += Math.min(n, many.counts.get(t) ?? 0) * t.length;
+  return out;
+}
+
+const alike = (shared: number, x: Bag, y: Bag) => shared > 0 && shared >= ALIKE * Math.min(x.size, y.size);
+
+/** Tokens joined into pieces; a space between two changed words counts as changed, so they read as one run. */
+function pieces(tokens: string[], changed: (i: number) => boolean): Piece[] {
+  const out: Piece[] = [];
+  tokens.forEach((text, i) => {
+    const marked = changed(i) || (isSpace(text) && i > 0 && i < tokens.length - 1 && changed(i - 1) && changed(i + 1));
+    const last = out[out.length - 1];
+    if (last?.changed === marked) last.text += text;
+    else out.push({ text, changed: marked });
+  });
+  return out;
+}
+
+/**
+ * A removed and an added line cut into what both have and what only one has; each side's pieces joined give its line
+ * back. Undefined when the two share too little for that to help, or are too long to compare quickly.
+ */
+export function changedWords(removed: string, added: string): { removed: Piece[]; added: Piece[] } | undefined {
+  if (removed.length + added.length > MAX_WORDS_CHARS) return undefined;
+  const x = words(removed);
+  const y = words(added);
+  if (x.length + y.length > MAX_WORDS) return undefined;
+  const [bx, by] = [bagOf(x), bagOf(y)];
+  if (!alike(inCommon(bx, by), bx, by)) return undefined;
+  const ids = new Map<string, number>();
+  const intern = (ts: string[]) => Int32Array.from(ts, (t) => ids.get(t) ?? (ids.set(t, ids.size), ids.size - 1));
+  const match = lcsMatch(intern(x), intern(y));
+  if (!match) return undefined;
+  const kept = new Uint8Array(y.length);
+  let shared = 0;
+  match.forEach((j, i) => {
+    if (j < 0) return;
+    kept[j] = 1;
+    if (!isSpace(x[i])) shared += x[i].length;
+  });
+  if (!alike(shared, bx, by)) return undefined;
+  return { removed: pieces(x, (i) => match[i] < 0), added: pieces(y, (j) => !kept[j]) };
+}
+
+/**
+ * For each of a change's removed lines the index of the added line to compare it with, or -1: in order when there are
+ * as many of each, otherwise the pairs, still in order, that have the most in common. Lines too unlike or too long for
+ * `changedWords` stay without a partner, and so do all of a change too large to try its lines against each other.
+ */
+export function pairLines(removed: string[], added: string[]): number[] {
+  const out = removed.map(() => -1);
+  const bag = (l: string) => bagOf(l.length > MAX_WORDS_CHARS ? [] : words(l));
+  if (removed.length === added.length) {
+    return out.map((_, i) => {
+      const [x, y] = [bag(removed[i]), bag(added[i])];
+      return alike(inCommon(x, y), x, y) ? i : -1;
+    });
+  }
+  const n = removed.length;
+  const m = added.length;
+  if (!n || !m || n * m > MAX_PAIRING) return out;
+  const xs = removed.map(bag);
+  const ys = added.map(bag);
+  const total = (bags: Bag[]) => bags.reduce((sum, b) => sum + b.counts.size, 0);
+  if (n * total(ys) + m * total(xs) > MAX_PAIRING) return out;
+
+  // `best[i, j]`: the most that lines from `i` and `j` on can have in common, pairing them in order.
+  const width = m + 1;
+  const best = new Float64Array((n + 1) * width);
+  const like = new Float64Array(n * m);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      const shared = inCommon(xs[i], ys[j]);
+      const l = alike(shared, xs[i], ys[j]) ? (2 * shared) / (xs[i].size + ys[j].size) : 0;
+      like[i * m + j] = l;
+      best[i * width + j] = Math.max(l + best[(i + 1) * width + j + 1], best[(i + 1) * width + j], best[i * width + j + 1]);
+    }
+  }
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    const here = best[i * width + j];
+    const l = like[i * m + j];
+    if (l && l + best[(i + 1) * width + j + 1] === here) out[i++] = j++;
+    else if (best[(i + 1) * width + j] === here) i++;
+    else j++;
+  }
+  return out;
+}
+
 /** At one change: `a`'s lines (mine), `b`'s (theirs), or `a`'s followed by `b`'s (both). */
 export type Choice = 'mine' | 'theirs' | 'both';
 

@@ -16,6 +16,7 @@ import {
   folderProblem,
   hasStorageAddress,
   isConfigured,
+  journalPath,
   linkProblem,
   loadSettings,
   normalFolder,
@@ -100,7 +101,7 @@ test('settings: storage address and sync config', () => {
   assert.deepEqual(c.exclude, [
     '.coffer/**', '.config/workspace*.json', '.trash/**', '.git/**', '.DS_Store',
     '.*', '*/**/.*/', '.!(config)/', '.config/**/node_modules/',
-    '.config/plugins/coffer/state.json', '.config/plugins/coffer/data.json', '.config/plugins/coffer/*.json.tmp', 'Private/', '*.tmp',
+    '.config/plugins/coffer/state.json', '.config/plugins/coffer/journal.json', '.config/plugins/coffer/data.json', '.config/plugins/coffer/*.json.tmp', 'Private/', '*.tmp',
   ]);
   assert.equal(c.deviceName, 'laptop');
   assert.equal(c.retentionDays, 1);
@@ -414,6 +415,14 @@ test('settings: the copy of a state file kept while it is saved never syncs', ()
   assert.ok(!vault('Notes/plan.json.tmp'));
 });
 
+test('settings: what the last syncs did, kept for a report, never syncs', () => {
+  const vault = compileExcludes(syncConfig(s3({ syncConfigDir: true }), '.obsidian', '.obsidian/plugins/coffer').exclude);
+  assert.equal(journalPath('.obsidian/plugins/coffer'), '.obsidian/plugins/coffer/journal.json');
+  assert.ok(vault('.obsidian/plugins/coffer/journal.json'));
+  assert.ok(vault('.obsidian/plugins/coffer/journal.json.tmp'));
+  assert.ok(!vault('.obsidian/plugins/other/journal.json'), "another plugin's own file does");
+});
+
 const site = (over: Partial<SiteSettings> = {}): SiteSettings => ({
   ...defaultSettings(false).site,
   endpoint: 'https://s3.example.com',
@@ -427,7 +436,7 @@ test('site: settings saved before the website, or with part of it, load with eve
   const empty = defaultSettings(false).site;
   assert.deepEqual(empty, {
     storageType: 's3', webdavUrl: '', webdavUser: '', webdavPasswordSecret: '', endpoint: '', region: 'auto', bucket: '', prefix: '', pathStyle: true,
-    accessKeySecret: '', secretKeySecret: '', title: '', home: '', whole: false, except: '', url: '', lastPublished: 0,
+    accessKeySecret: '', secretKeySecret: '', title: '', home: '', whole: false, except: '', url: '', lastPublished: 0, unfinished: 0,
   });
   const old = { ...s3(), deviceName: 'laptop' } as Partial<Settings>;
   delete old.site;

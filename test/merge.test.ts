@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { merge3, mergeAdded, mergeAddedCanvas, mergeByLines, mergeCanvas, mergeJson, mergeNote, words } from '../src/core/merge.ts';
+import { changedWords, merge3, mergeAdded, mergeAddedCanvas, mergeByLines, mergeCanvas, mergeJson, mergeNote, pairLines, words, type Piece } from '../src/core/merge.ts';
 import { rng } from '../src/testing/netsim.ts';
 
 test('merge3 by words: different sentences of one paragraph merge', () => {
@@ -585,4 +585,108 @@ test('mergeJson merges keyed bookmark arrays recursively without colon key colli
   const cTheirs = obsidian([node('a', { styleAttributes: { border: 'solid', textAlign: 'center' } })]);
   const cm = parse(mergeCanvas(cBase, cOurs, cTheirs));
   assert.deepEqual(cm.nodes[0].styleAttributes, { border: 'dashed', textAlign: 'center' });
+});
+
+/** Pieces as text, the changed ones in ⟨⟩. */
+const shown = (pieces: Piece[]) => pieces.map((p) => (p.changed ? `⟨${p.text}⟩` : p.text)).join('');
+const marked = (removed: string, added: string) => {
+  const w = changedWords(removed, added);
+  return w && [shown(w.removed), shown(w.added)];
+};
+
+test('changedWords marks the words only one line has, and changed words with a space between as one run', () => {
+  assert.deepEqual(marked('We meet on Friday at noon.', 'We meet on Monday at noon.'), ['We meet on ⟨Friday⟩ at noon.', 'We meet on ⟨Monday⟩ at noon.']);
+  assert.deepEqual(marked('The small red car is parked outside the house', 'The big blue car is parked outside the house'), [
+    'The ⟨small red⟩ car is parked outside the house',
+    'The ⟨big blue⟩ car is parked outside the house',
+  ]);
+  assert.deepEqual(marked('- [ ] Call Bob', '- [x] Call Bob'), ['- ⟨[ ]⟩ Call Bob', '- ⟨[x]⟩ Call Bob']);
+  // One line carried on: nothing is marked in the other.
+  assert.deepEqual(marked('Buy milk', 'Buy milk and eggs'), ['Buy milk', 'Buy milk⟨ and eggs⟩']);
+  assert.deepEqual(marked('one two three', 'one  two three'), ['one⟨ ⟩two three', 'one⟨  ⟩two three']);
+  assert.deepEqual(marked('same words here', 'same words here'), ['same words here', 'same words here']);
+  assert.deepEqual(marked('今天天气很好我们去公园玩', '今天天气很棒我们去公园玩'), ['今天天气很⟨好⟩我们去公园玩', '今天天气很⟨棒⟩我们去公园玩']);
+  assert.deepEqual(marked('Party 🎉 on Friday\r\n', 'Party 🎂 on Friday\r\n'), ['Party ⟨🎉⟩ on Friday\r\n', 'Party ⟨🎂⟩ on Friday\r\n']);
+});
+
+test('changedWords leaves lines whole that share too little, or nothing', () => {
+  assert.equal(changedWords('I like cats', 'We sold the house in spring'), undefined);
+  assert.equal(changedWords('The meeting is on the 5th of May', 'A summary of the book on the table'), undefined);
+  assert.equal(changedWords('', 'new text'), undefined);
+  assert.equal(changedWords('   ', '  \t'), undefined);
+  // The same words in another order are not the same text.
+  assert.equal(changedWords('alpha beta gamma delta epsilon', 'epsilon delta gamma beta alpha'), undefined);
+});
+
+test('changedWords answers quickly for any line: a very long one stays whole', () => {
+  const r = rng(5);
+  const line = (n: number) => Array.from({ length: n }, () => `w${(r() * 300) | 0}`).join(' ');
+  const timed = (removed: string, added: string) => {
+    const t = performance.now();
+    const w = changedWords(removed, added);
+    const ms = performance.now() - t;
+    assert.ok(ms < 3000, `took ${ms} ms`);
+    return w;
+  };
+  const book = line(500_000);
+  assert.equal(timed(book, `${book} more`), undefined);
+  assert.equal(timed('字'.repeat(9000), '字'.repeat(9001)), undefined);
+  // Just short enough to compare, with nothing but common words in another order.
+  timed(line(1400), line(1400));
+  const long = line(1000);
+  assert.ok(timed(long, long.replace(' ', ' new ')));
+});
+
+test('property: the pieces of a line joined give it back, and what is not marked is the same on both sides', () => {
+  const r = rng(29);
+  const pick = (n: number) => (r() * n) | 0;
+  const vocab = ['alpha', 'beta', 'Đẹp', 'e\u0301', '🎉', '👩‍👩‍👧', '今', '日', 'は', 'カ', 'ไทย', '[ ]', '**b**', ' ', '  ', '\t', '\u00a0', '\ud83d', ',', '.'];
+  let compared = 0;
+  for (let iter = 0; iter < 4000; iter++) {
+    const tokens = Array.from({ length: pick(16) }, () => vocab[pick(vocab.length)] + (pick(3) ? ' ' : ''));
+    const other = [...tokens];
+    for (let n = pick(4); n > 0; n--) other.splice(pick(other.length + 1), pick(2), vocab[pick(vocab.length)] + (pick(3) ? ' ' : ''));
+    const ending = () => ['', '\n', '\r\n', '\r'][pick(4)];
+    const [a, b] = [tokens.join('') + ending(), other.join('') + ending()];
+    const w = changedWords(a, b);
+    if (!w) continue;
+    compared++;
+    const join = (ps: Piece[]) => ps.map((p) => p.text).join('');
+    assert.equal(join(w.removed), a, `iter ${iter}`);
+    assert.equal(join(w.added), b, `iter ${iter}`);
+    const kept = (ps: Piece[]) => ps.filter((p) => !p.changed).map((p) => p.text).join('').replace(/\s+/g, '');
+    assert.equal(kept(w.removed), kept(w.added), `iter ${iter}`);
+    for (const ps of [w.removed, w.added]) ps.forEach((p, i) => assert.ok(p.text && (!i || p.changed !== ps[i - 1].changed), `iter ${iter}: pieces alternate`));
+  }
+  assert.ok(compared > 1000, `${compared} compared`);
+});
+
+test('pairLines: as many removed as added pair in order, and lines too unlike have no partner', () => {
+  assert.deepEqual(pairLines(['buy milk\n', 'call Ann\n'], ['buy oat milk\n', 'call Ann today\n']), [0, 1]);
+  assert.deepEqual(pairLines(['buy milk\n', 'call Ann\n'], ['something else\n', 'call Ann today\n']), [-1, 1]);
+  // In order, even where the lines were swapped.
+  assert.deepEqual(pairLines(['first line here', 'second row there'], ['second row there', 'first line here']), [-1, -1]);
+  assert.deepEqual(pairLines(['\n'], ['\n']), [-1]);
+});
+
+test('pairLines: a different count pairs by likeness, never crossing', () => {
+  const [milk, ann, tax] = ['- [ ] buy milk at the shop', '- [ ] call Ann about Friday', '- [ ] send the tax letter'];
+  assert.deepEqual(pairLines([milk, tax], ['a new first line', `${milk} today`, 'another one', tax.replace('[ ]', '[x]')]), [1, 3]);
+  assert.deepEqual(pairLines([milk, ann, tax], [ann.replace('Friday', 'Monday')]), [-1, 0, -1]);
+  // Both are alike, the second more so.
+  assert.deepEqual(pairLines(['we leave on Friday by train'], ['we leave on Monday by car', 'we leave on Friday by train at noon']), [1]);
+  // Swapped lines: only one of the two can keep its partner.
+  assert.equal(pairLines([milk, ann], [ann, milk, 'more']).filter((j) => j >= 0).length, 1);
+  assert.deepEqual(pairLines([], ['x']), []);
+  assert.deepEqual(pairLines(['x'], []), [-1]);
+});
+
+test('pairLines stays quick on a very large change, leaving its lines whole', () => {
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i} of a list that goes on`);
+  const t = performance.now();
+  assert.ok(pairLines(lines(5000), lines(5001)).every((j) => j === -1));
+  assert.equal(pairLines(lines(2000), lines(2000)).filter((j) => j >= 0).length, 2000);
+  assert.ok(pairLines(['x '.repeat(400_000), 'y'], ['x '.repeat(400_000)]).every((j) => j === -1));
+  const ms = performance.now() - t;
+  assert.ok(ms < 3000, `took ${ms} ms`);
 });

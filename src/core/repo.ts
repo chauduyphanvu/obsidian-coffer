@@ -363,10 +363,12 @@ export class Repo {
     throw new Error('The vault key file in storage, vault.json, is damaged');
   }
 
-  static async open(store: RemoteStore, passphrase: string, create: { kdfIterations: number; chunk: ChunkParams; format?: number }): Promise<Repo> {
+  /** Opens the vault in `store`, or starts one there as `create` says; without that, storage that holds none is an error. */
+  static async open(store: RemoteStore, passphrase: string, create?: { kdfIterations: number; chunk: ChunkParams; format?: number }): Promise<Repo> {
     let raw = await store.get(HEADER_KEY);
     if (!raw) {
       await refuseOrphans(store);
+      if (!create) throw new StorageGoneError();
       const { header: kdf, keys } = await createKeys(passphrase, create.kdfIterations);
       const header: Header = { format: create.format ?? INLINE_FORMAT, id: toB64(randomBytes(12)), kdf, chunk: create.chunk };
       if (await store.put(HEADER_KEY, utf8.encode(JSON.stringify(header)), { ifNoneMatch: true })) {

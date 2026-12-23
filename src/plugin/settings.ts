@@ -120,6 +120,8 @@ export interface SiteSettings {
   url: string;
   /** When a publish last finished here; 0 before the first. */
   lastPublished: number;
+  /** When a publish began here that did not finish, with none finished since; otherwise 0. */
+  unfinished: number;
 }
 
 export interface Settings extends Storage {
@@ -175,6 +177,11 @@ export interface Settings extends Storage {
   offersTold: string[];
   /** Offers the user chose not to add on this device, by share id. */
   offersHidden: string[];
+  /**
+   * The newest commit “Show recent changes” has shown here of each place: a shared folder by its id, the vault by the
+   * branch this device was on ('' for the main line), as each branch numbers its commits by itself.
+   */
+  activitySeen: Record<string, number>;
   site: SiteSettings;
 }
 
@@ -196,6 +203,7 @@ const SITE_DEFAULTS: SiteSettings = {
   except: '',
   url: '',
   lastPublished: 0,
+  unfinished: 0,
 };
 
 export function defaultSettings(isMobile: boolean): Settings {
@@ -241,6 +249,7 @@ export function defaultSettings(isMobile: boolean): Settings {
     shares: [],
     offersTold: [],
     offersHidden: [],
+    activitySeen: {},
     site: { ...SITE_DEFAULTS },
   };
 }
@@ -390,6 +399,9 @@ export function siteLink(site: SiteSettings): string {
 /** Where an engine keeps this device's sync state, inside the plugin's own folder: the vault's, or share `id`'s. */
 export const statePath = (pluginDir: string, id = '') => `${pluginDir}/${id ? `state-${id}` : 'state'}.json`;
 
+/** Where this device keeps what its last syncs did, for a report (report.ts). */
+export const journalPath = (pluginDir: string) => `${pluginDir}/journal.json`;
+
 /**
  * Where a shared folder with members keeps the newest member list this device accepted: apart from its sync state,
  * which carrying on from storage or downloading again resets, and this must survive.
@@ -429,6 +441,7 @@ export function syncConfig(s: Settings, configDir: string, pluginDir: string): S
       ...unlisted(configDir, s.syncConfigDir),
       // Device-specific. The plugin's code itself does sync, so an update reaches every device.
       statePath(pluginDir),
+      journalPath(pluginDir),
       `${pluginDir}/data.json`,
       // A state file's copy while it is saved, or left by an app stopped then (statefile.ts).
       `${pluginDir}/*.json.tmp`,

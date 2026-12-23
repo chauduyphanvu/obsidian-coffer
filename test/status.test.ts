@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { WrongPassphraseError } from '../src/core/crypto.ts';
-import { HistoryError, SafetyError, StorageGoneError, type SyncResult } from '../src/core/engine.ts';
+import { BranchClosedError, HistoryError, SafetyError, StorageGoneError, UnverifiedError, type SyncResult } from '../src/core/engine.ts';
 import { MissingFolderError } from '../src/core/scopedfs.ts';
 import { plural } from '../src/core/text.ts';
-import { connectError, describeFailure, inShare, isConflictProblem, keptNote, keysMissingProblem, leftInStorage, lostProblems, missingProblem, passphraseFailure, quietText, resultProblems, RunProgress, staleProblem, statusText, summarize, targetProblems, type Problem } from '../src/plugin/status.ts';
+import { momentLabel } from '../src/plugin/restore.ts';
+import { ForeignSiteError, ManifestError, VaultLocationError } from '../src/publish/deploy.ts';
+import { addedNotice, connectError, describeFailure, goneVault, inShare, isConflictProblem, keptNote, keysMissingProblem, leftInStorage, lostProblems, missingProblem, passphraseFailure, publishedText, publishError, quietText, resultProblems, ribbonButton, RunProgress, sendingAll, sendingOf, staleProblem, startAgainTexts, statusText, summarize, targetProblems, type Problem, type Sender } from '../src/plugin/status.ts';
 
 const result = (over: Partial<SyncResult> = {}): SyncResult => ({
   pushed: 0, pulled: 0, deletedLocal: 0, deletedRemote: 0, merged: 0, conflictCopies: [], skipped: 0, tooLarge: [], deferred: [], unsent: [], arrived: [], errors: [], commits: 0, rounds: 1, ...over,
@@ -53,6 +55,35 @@ test('storage that no longer holds the vault is told apart for the vault and for
   const opening = new StorageGoneError('The shared folder is missing from storage: its key file, vault.json, is gone');
   assert.deepEqual(describeFailure(opening, { owner: false, ownerName: 'Vu' }, true), share);
   assert.notEqual(describeFailure(new Error(opening.message), { owner: false, ownerName: 'Vu' }, true).id, 'storage-gone', 'told by its type, not its words');
+});
+
+test('the card of a vault whose storage is gone says what it held and what to do, and only a device that sends may start again', () => {
+  const now = new Date(2026, 10, 12, 9, 0).getTime();
+  const synced = new Date(2026, 10, 11, 18, 5).getTime();
+  const base = describeFailure(new StorageGoneError());
+  const when = momentLabel(synced, now);
+  assert.match(when, /^yesterday at /);
+  const held = { files: 2431, left: ['a.bin'] };
+  const p = goneVault(base, held, synced, false, now);
+  assert.deepEqual([p.id, p.severity, p.title, p.action], [base.id, base.severity, base.title, 'start-again']);
+  assert.equal(p.detail, `${base.detail}\nIt held 2,431 files when this device last synced, ${when}.`);
+  assert.equal(goneVault(base, { files: 1, left: [] }, synced, false, now).detail, `${base.detail}\nIt held 1 file when this device last synced, ${when}.`);
+  for (const p of [goneVault(base, undefined, synced, false, now), goneVault(base, { files: 0, left: [] }, synced, false, now), goneVault(base, held, 0, false, now)]) {
+    assert.equal(p.detail, base.detail, 'nothing is said that is not known');
+  }
+  assert.match(goneVault(base, held, synced, true, now).detail, / yesterday at [^\n]+\.\nThis device only receives changes\. If the vault is not coming back, start again on a device that also sends them\.$/);
+});
+
+test('starting again says what is lost, and how many files were only in storage when there are any', () => {
+  const lines = startAgainTexts(0);
+  assert.match(lines[0], /^A new synced vault is made in your storage from the files on this device\.$/);
+  assert.match(lines[1], /Older versions and deleted files can no longer be brought back/);
+  assert.match(lines[2], /Nothing on them is deleted, and where a file differs, both versions are kept/);
+  assert.ok(!lines.some((l) => /only in storage/.test(l)));
+  const some = startAgainTexts(1200);
+  assert.equal(some.length, lines.length + 1);
+  assert.equal(some[2], '1,200 files were only in storage and not on this device. They are gone, unless another of your devices has them.');
+  assert.equal(startAgainTexts(1)[2], '1 file was only in storage and not on this device. It is gone, unless another of your devices has it.');
 });
 
 test('failures are described by what the user can do about them', () => {
@@ -196,18 +227,89 @@ test('one place\'s problems: offline only once it lasts a day, and conflict copi
 test('a status line names the worst problem, or when it synced and how much is left to review', () => {
   const critical = describeFailure(new WrongPassphraseError());
   const warning = resultProblems(result({ tooLarge: ['v.mov'] }), [], 200);
-  assert.deepEqual(statusText([critical], 0, false), { text: 'Wrong passphrase', tone: 'critical' });
-  assert.deepEqual(statusText([critical, critical], 0, false), { text: '2 problems need attention', tone: 'critical' });
-  assert.deepEqual(statusText(warning, 0, false), { text: 'Not synced yet · 1 thing to review', tone: 'warning' });
-  assert.deepEqual(statusText([], 0, true), { text: 'Not synced yet · offline', tone: 'ok' });
-  assert.match(statusText([], 1_800_000_000_000, false).text, /^Synced /);
+  const never = { lastSuccess: 0, offline: false };
+  assert.deepEqual(statusText([critical], never, NOW), { text: 'Wrong passphrase', tone: 'critical' });
+  assert.deepEqual(statusText([critical, critical], never, NOW), { text: '2 problems need attention', tone: 'critical' });
+  assert.deepEqual(statusText(warning, never, NOW), { text: 'Not synced yet · 1 thing to review', tone: 'warning' });
+  assert.deepEqual(statusText([], { ...never, offline: true }, NOW), { text: 'Not synced yet · offline', tone: 'ok' });
+  assert.deepEqual(statusText([], { ...never, sending: 'waits' }, NOW), { text: 'Not synced yet', tone: 'ok' });
+  assert.match(statusText([], { lastSuccess: 1_800_000_000_000, offline: false }, 1_800_000_000_000).text, /^Synced /);
+});
+
+/** 14:40 on Wednesday 11 November 2026, wherever the test runs, and other moments by their day of that month. */
+const NOW = new Date(2026, 10, 11, 14, 40).getTime();
+const on = (day: number, hour: number, minute: number) => new Date(2026, 10, day, hour, minute).getTime();
+const clock = (time: number) => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+test('a status line says whether what was changed here is sent, with the day in front when the last sync was not today', () => {
+  const at = on(11, 14, 32);
+  assert.deepEqual(statusText([], { lastSuccess: at, offline: false, sending: 'waits' }, NOW), { text: 'Changes to send', tone: 'waiting' });
+  assert.deepEqual(statusText([], { lastSuccess: at, offline: false, sending: 'sent' }, NOW), { text: `All sent · ${clock(at)}`, tone: 'ok' });
+  assert.equal(statusText([], { lastSuccess: on(10, 18, 5), offline: false, sending: 'sent' }, NOW).text, `All sent · yesterday ${clock(on(10, 18, 5))}`);
+  assert.equal(statusText([], { lastSuccess: on(10, 23, 59), offline: false }, on(11, 0, 1)).text, `Synced yesterday ${clock(on(10, 23, 59))}`, 'by the calendar, not by hours');
+  const older = statusText([], { lastSuccess: on(9, 18, 5), offline: false }, NOW).text;
+  assert.ok(older.startsWith('Synced ') && older.endsWith(clock(on(9, 18, 5))) && !older.includes('yesterday') && older.includes('9'), older);
+  assert.deepEqual(statusText([], { lastSuccess: at, offline: false }, NOW), { text: `Synced ${clock(at)}`, tone: 'ok' }, 'a device that only receives sends nothing');
+});
+
+test('what waits to be sent is told beside being offline and things to review', () => {
+  const warning = resultProblems(result({ tooLarge: ['v.mov'] }), [], 200);
+  const at = on(11, 14, 32);
+  assert.deepEqual(statusText([], { lastSuccess: at, offline: true, sending: 'waits' }, NOW), { text: 'Changes to send · offline', tone: 'waiting' });
+  assert.deepEqual(statusText(warning, { lastSuccess: at, offline: true, sending: 'waits' }, NOW), { text: 'Changes to send · offline · 1 thing to review', tone: 'warning' });
+  assert.equal(statusText(warning, { lastSuccess: at, offline: false, sending: 'sent' }, NOW).text, `All sent · ${clock(at)} · 1 thing to review`);
+});
+
+test('while the settings folder syncs, whose changes no event tells of, only the notes are said to be sent and in sync', () => {
+  const at = { lastSuccess: on(11, 14, 32), offline: false, settings: true };
+  const sent = statusText([], { ...at, sending: 'sent' }, NOW);
+  assert.deepEqual(sent, { text: `All notes sent · ${clock(at.lastSuccess)}`, tone: 'ok' });
+  assert.deepEqual(ribbonButton(sent, 'sent'), { icon: 'check-circle', label: `Sync now (all notes sent · ${clock(at.lastSuccess)})` });
+  assert.equal(statusText([], { ...at, sending: 'waits' }, NOW).text, 'Changes to send');
+  assert.equal(statusText([], at, NOW).text, `Synced ${clock(at.lastSuccess)}`);
+  assert.equal(quietText(false, false, true), 'All notes are in sync.');
+  assert.equal(quietText(false, true, true), quietText(false, true));
+  assert.equal(quietText(true, false, true), quietText(true, false));
+});
+
+test('all is sent once every place that sends has sent; a member’s device that waits to be confirmed sends later, one that may only read never does', () => {
+  const place = (over: Partial<Sender> = {}): Sender => ({ readOnly: false, changed: false, found: [], synced: true, ...over });
+  const unsent = resultProblems(result({ unsent: ['a.md'] }), [], 200, 'Vu');
+  const waiting = { mayWrite: false, waiting: true };
+  const reads = { mayWrite: false, waiting: false };
+
+  assert.equal(sendingAll(place(), []), 'sent');
+  assert.equal(sendingAll(place(), [place({ changed: true })]), 'waits');
+  assert.equal(sendingAll(place({ synced: false }), []), undefined);
+  assert.equal(sendingAll(place(), [place({ synced: false })]), undefined);
+  assert.equal(sendingAll(place({ readOnly: true }), [place()]), undefined);
+  assert.equal(sendingAll(place({ readOnly: true }), [place({ changed: true })]), 'waits');
+
+  assert.equal(sendingAll(place(), [place({ standing: waiting, found: unsent })]), 'waits', 'kept back by its last sync');
+  assert.equal(sendingAll(place(), [place({ standing: waiting, changed: true })]), 'waits', 'changed since');
+  assert.equal(sendingAll(place(), [place({ standing: waiting })]), 'sent');
+  assert.equal(sendingAll(place(), [place({ standing: waiting, found: unsent, readOnly: true })]), 'sent', 'set to only receive as well: it will not send them');
+
+  assert.equal(sendingAll(place(), [place({ standing: reads, found: unsent })]), 'sent');
+  assert.equal(sendingOf(place({ standing: reads, found: unsent })), undefined);
+  assert.equal(sendingOf(place({ standing: { mayWrite: true, waiting: false } })), 'sent');
+});
+
+test('the ribbon button shows the same by its icon and label, and still says that it syncs', () => {
+  const line = (sending?: 'waits' | 'sent') => ribbonButton(statusText([], { lastSuccess: on(11, 14, 32), offline: false, sending }, NOW), sending);
+  assert.deepEqual(line('waits'), { icon: 'upload-cloud', label: 'Sync now (changes to send)' });
+  assert.deepEqual(line('sent'), { icon: 'check-circle', label: `Sync now (all sent · ${clock(on(11, 14, 32))})` });
+  assert.deepEqual(line(), { icon: 'refresh-cw', label: `Sync now (synced ${clock(on(11, 14, 32))})` });
+  assert.deepEqual(ribbonButton({ text: 'Receiving 4 of 10', tone: 'busy' }, undefined), { icon: 'refresh-cw', label: 'Sync now' }, 'not written again for every file');
+  assert.deepEqual(ribbonButton({ text: 'Not set up', tone: 'off' }, undefined), { icon: 'refresh-cw', label: 'Sync now' });
+  assert.deepEqual(ribbonButton({ text: 'Wrong passphrase', tone: 'critical' }, 'waits'), { icon: 'alert-triangle', label: 'Sync: Wrong passphrase' });
 });
 
 test('offline is told beside whatever else is listed, not instead of it', () => {
   const warning = resultProblems(result({ tooLarge: ['v.mov'] }), [], 200);
-  assert.deepEqual(statusText(warning, 0, true), { text: 'Not synced yet · offline · 1 thing to review', tone: 'warning' });
+  assert.deepEqual(statusText(warning, { lastSuccess: 0, offline: true }, NOW), { text: 'Not synced yet · offline · 1 thing to review', tone: 'warning' });
   const two = resultProblems(result({ tooLarge: ['v.mov'], unsent: ['a.md'] }), [], 200);
-  assert.match(statusText(two, 1_800_000_000_000, true).text, /^Synced .* · offline · 2 things to review$/);
+  assert.match(statusText(two, { lastSuccess: 1_800_000_000_000, offline: true }, 1_800_000_000_000).text, /^Synced .* · offline · 2 things to review$/);
 });
 
 test('files changed here are a problem of the place only while it only receives', () => {
@@ -222,6 +324,29 @@ test('the problems screen does not call it in sync while offline or while change
   assert.equal(quietText(false, false), 'Everything is in sync.');
   assert.equal(quietText(false, true), 'Changes made here are waiting to be sent.');
   for (const waiting of [false, true]) assert.match(quietText(true, waiting), /^Can't reach the storage, so changes made here are not sent/);
+});
+
+test('publishing the website says why it failed in the words of a sync, and in its own where those say what to do', () => {
+  const refused = 'S3 PUT index.html failed with HTTP 403 (AccessDenied)';
+  assert.equal(publishError(refused, 's3'), connectError(refused, 's3'));
+  assert.equal(publishError('fetch failed', 'webdav'), "Can't reach the storage. Check the address and the connection.\nfetch failed");
+  for (const own of [new VaultLocationError(), new ForeignSiteError(), new ManifestError(), new ManifestError(true)]) assert.equal(publishError(own.message, 's3'), own.message);
+  assert.equal(publishError('The website is already being published.', 's3'), 'The website is already being published.');
+});
+
+test('the website says when it was last published, and that a later publish did not finish until one does', () => {
+  const [last, later] = [on(10, 14, 2), on(11, 14, 10)];
+  assert.equal(publishedText({ lastPublished: 0, unfinished: 0 }, false, NOW), 'Not published yet.');
+  assert.equal(publishedText({ lastPublished: last, unfinished: 0 }, false, NOW), `Last published yesterday at ${clock(last)}.`);
+  assert.equal(publishedText({ lastPublished: last, unfinished: later }, false, NOW), `Last published yesterday at ${clock(last)}. A publish today at ${clock(later)} did not finish.`);
+  assert.equal(publishedText({ lastPublished: last, unfinished: later }, true, NOW), `Last published yesterday at ${clock(last)}.`, 'it is still going');
+  assert.equal(publishedText({ lastPublished: 0, unfinished: later }, false, NOW), `Not published yet. A publish today at ${clock(later)} did not finish.`);
+});
+
+test('a shared folder added with its window closed: in sync, not in sync yet, or not added, and why', () => {
+  assert.equal(addedNotice('Family', {}), '“Family” was added and is in sync.');
+  assert.equal(addedNotice('Family', { problem: describeFailure(new Error('fetch failed')) }), "“Family” was added, but it is not in sync yet. Can't reach the storage. Sync tries again on its own.");
+  assert.equal(addedNotice('Family', { error: 'Could not join: the invite was used already' }), '“Family” was not added. Could not join: the invite was used already');
 });
 
 test('files left in storage are counted once every place has said, and not before', () => {
@@ -308,4 +433,25 @@ test('an engine that keeps working after its place ended says nothing that shows
 test('a passphrase change that failed says the passphrase was not changed, in plain words when storage is out of reach', () => {
   assert.equal(passphraseFailure(new Error('WebDAV GET failed with HTTP 503')), "The passphrase was not changed: can't reach the storage. Try again when it is back. (WebDAV GET failed with HTTP 503)");
   assert.equal(passphraseFailure(new Error('WebDAV PUT failed with HTTP 403')), 'The passphrase was not changed: WebDAV PUT failed with HTTP 403');
+});
+
+test('a problem links to a guide where one explains it, in a shared folder too, and to none where the guides say nothing more', () => {
+  const guide = (p: Problem) => p.guide;
+  const member = { owner: false, ownerName: 'Ann' };
+  assert.equal(guide(describeFailure(new SafetyError(20, 0))), 'safety-checks');
+  assert.equal(guide(describeFailure(new StorageGoneError())), 'safety-checks');
+  assert.equal(guide(describeFailure(new StorageGoneError(), member, true)), undefined);
+  assert.equal(guide(goneVault(describeFailure(new StorageGoneError()), undefined, 0, false, 0)), 'safety-checks');
+  assert.equal(guide(describeFailure(new BranchClosedError('Plans'))), 'closed-branch');
+  assert.equal(guide(describeFailure(new UnverifiedError(3, 'not signed'), member, true)), 'shared-folders');
+  assert.deepEqual(lostProblems({ current: ['a.md'], earlier: ['b.md'] }).map(guide), ['lost-data', 'lost-data']);
+  assert.deepEqual(['offline: fetch failed', 'HTTP 403', 'NoSuchBucket', 'something else'].map((m) => guide(describeFailure(new Error(m)))), [undefined, undefined, undefined, undefined]);
+
+  const found = resultProblems(result({ tooLarge: ['big.mov'], unsent: ['a.md'], errors: [{ path: 'x', message: 'y' }] }), ['c (conflict Mac 20261222-091400).md'], 200);
+  assert.deepEqual(found.map((p) => [p.id.split(':')[0], p.guide]), [['failed-files', undefined], ['conflicts', 'conflicts'], ['too-large', 'what-syncs'], ['unsent', 'receives-only']]);
+  assert.deepEqual(found.map((p) => inShare(p, { id: 'x', folder: 'Family' }).guide), found.map(guide));
+  // A member who may only suggest, or who waits for the owner, did not turn on "Only receive changes".
+  for (const [waitingFor, suggestTo] of [[undefined, 'Ann'], ['Ann', undefined]]) {
+    assert.deepEqual(resultProblems(result({ unsent: ['a.md'] }), [], 200, waitingFor, suggestTo).map(guide), [undefined]);
+  }
 });

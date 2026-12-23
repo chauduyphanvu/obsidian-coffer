@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agoText, deviceKey, forgetDevice, heartbeatDue, listDevices, statusText, statusTone, writeHeartbeat, type DeviceStatus } from '../src/core/devices.ts';
+import { agoText, deviceKey, forgetDevice, heartbeatDue, keepsUpText, listDevices, statusText, statusTone, withCommits, writeHeartbeat, type DeviceStatus } from '../src/core/devices.ts';
 import { MemoryStore } from '../src/stores/memory.ts';
 import { SimStore } from '../src/testing/netsim.ts';
 import { Device } from './helpers.ts';
@@ -297,6 +297,8 @@ test('the words and tone for each state', () => {
   assert.equal(statusText(behind(12, MINUTE), now), '12 changes behind, as of 1 minute ago');
   assert.equal(statusText(behind(3, 12 * MINUTE), now), '3 changes behind, as of 12 minutes ago');
   assert.equal(statusText(behind(3, 2 * DAY), now), '3 changes behind, as of 2 days ago');
+  assert.equal(statusText(behind(3), now, true), '3 changes behind', 'when it was last seen stands beside it');
+  assert.equal(statusText(behind(1, 12 * MINUTE), now, true), '1 change behind');
   assert.equal(statusTone(behind(1)), 'warning');
 
   const quiet = (days: number) => device({ state: 'quiet', behind: 4, lastSeen: now - days * DAY - HOUR });
@@ -309,4 +311,33 @@ test('the words and tone for each state', () => {
   assert.match(text, /^This device and Pixel disagree about the sync history\./);
   assert.match(text, /"Check synced data for damage"/);
   assert.equal(statusTone(diverged), 'critical');
+});
+
+test('another device in a sentence: it has everything, or how far behind it is and when it was last seen', () => {
+  const now = 1_800_000_000_000;
+  const mac = (over: Partial<DeviceStatus>): DeviceStatus => ({ name: 'MacBook Air', platform: 'macOS', version: '1', lastSeen: now - 2 * HOUR, behind: 0, isSelf: false, state: 'current', ...over });
+  assert.equal(keepsUpText(mac({}), now), 'MacBook Air has everything');
+  assert.equal(keepsUpText(mac({ state: 'behind', behind: 3 }), now), 'MacBook Air is 3 changes behind, last seen 2 hours ago');
+  assert.equal(keepsUpText(mac({ state: 'behind', behind: 1, lastSeen: now }), now), 'MacBook Air is 1 change behind, last seen just now');
+  assert.equal(keepsUpText(mac({ state: 'quiet', behind: 4, lastSeen: now - 9 * DAY }), now), 'MacBook Air is 4 changes behind, last seen 9 days ago');
+  assert.equal(keepsUpText(mac({ state: 'quiet', lastSeen: now - 9 * DAY }), now), 'MacBook Air has everything', 'nothing changed since');
+  assert.match(keepsUpText(mac({ state: 'diverged' }), now), /^This device and MacBook Air disagree/);
+  assert.equal(keepsUpText(mac({ line: 'draft' }), now), 'MacBook Air is on another branch, last seen 2 hours ago');
+  assert.equal(keepsUpText(mac({}), now, 'draft'), 'MacBook Air is on the main line, last seen 2 hours ago');
+  assert.equal(keepsUpText(mac({ line: 'draft' }), now, 'draft'), 'MacBook Air has everything');
+});
+
+test('a device holds at least what it sent itself, however old its record is', () => {
+  const now = 1_800_000_000_000;
+  const d = (name: string, over: Partial<DeviceStatus> = {}): DeviceStatus => ({ name, platform: 'iOS', version: '1', lastSeen: now - HOUR, behind: 5, isSelf: false, state: 'behind', ...over });
+  const sent = (device: string, seq: number, ago: number) => ({ seq, device, time: now - ago });
+  const [phone, mac, pad] = withCommits([d('iPhone'), d('Mac'), d('iPad')], [sent('iPhone', 97, 3 * MINUTE), sent('iPhone', 100, MINUTE), sent('Mac', 98, 2 * MINUTE)], 100);
+  assert.deepEqual([phone.behind, phone.state, phone.lastSeen], [0, 'current', now - MINUTE]);
+  assert.equal(keepsUpText(mac, now), 'Mac is 2 changes behind, last seen 2 minutes ago');
+  assert.deepEqual(pad, d('iPad'), 'it sent nothing');
+
+  const fresh = d('iPhone', { behind: 0, state: 'current', lastSeen: now });
+  assert.deepEqual(withCommits([fresh], [sent('iPhone', 90, MINUTE)], 100), [fresh], 'its record is the newer one');
+  const elsewhere = d('iPhone', { line: 'draft', behind: 0, state: 'current' });
+  assert.deepEqual(withCommits([elsewhere], [sent('iPhone', 100, MINUTE)], 100), [elsewhere], 'numbers of two branches do not compare');
 });

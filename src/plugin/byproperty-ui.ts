@@ -7,7 +7,7 @@ import { isNote, removedText, type Survey } from './byproperty.ts';
 import type CofferPlugin from './main.ts';
 import { lookup } from './obsidianfs.ts';
 import type { Share } from './settings.ts';
-import { button, buttonRow, message, openLink } from './ui.ts';
+import { button, buttonRow, keepPlace, message, openLink, rowOf } from './ui.ts';
 
 /** How many files a list shows before it says how many more there are. */
 const SHOWN = 200;
@@ -97,7 +97,7 @@ export class WhatsSharedModal extends Modal {
   /** Draws the screen again where it was scrolled to. */
   private render(): void {
     const at = [this.modalEl.scrollTop, this.contentEl.scrollTop];
-    this.draw();
+    keepPlace(this.contentEl, () => this.draw());
     [this.modalEl.scrollTop, this.contentEl.scrollTop] = at;
   }
 
@@ -177,7 +177,7 @@ export class WhatsSharedModal extends Modal {
 
     const row = buttonRow(c);
     button(row, 'Close', () => this.close());
-    button(row, this.plugin.running ? 'Syncing…' : 'Sync now', () => this.act(() => this.plugin.sync(true)), 'cta').setDisabled(disabled || this.plugin.running);
+    button(row, this.plugin.running ? 'Syncing…' : 'Sync now', () => this.act(() => this.plugin.sync(true)), 'cta', 'sync').setDisabled(disabled || this.plugin.running);
   }
 
   private whyNot(n: Survey['notShared'][number]): string {
@@ -194,6 +194,7 @@ export class WhatsSharedModal extends Modal {
 
   private row(list: HTMLElement, path: string, sub = ''): HTMLElement {
     const row = list.createDiv({ cls: 'coffer-file' });
+    rowOf(row, path);
     const text = row.createSpan({ text: path });
     if (sub) text.createDiv({ cls: 'coffer-hint', text: sub });
     return row;
@@ -264,6 +265,10 @@ export class RemoveModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     const name = this.share.property;
     const notes = this.paths.filter(isNote);
@@ -290,7 +295,7 @@ export class RemoveModal extends Modal {
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
-    button(row, this.busy ? 'Removing…' : `Remove from “${name}”`, () => this.remove(), 'warning').setDisabled(this.busy);
+    button(row, this.busy ? 'Removing…' : `Remove from “${name}”`, () => this.remove(), 'warning', 'remove').setDisabled(this.busy);
   }
 
   private async remove(): Promise<void> {

@@ -4,7 +4,7 @@ import { agoText, forgetDevice, listDevices, statusText, statusTone, type Device
 import type { RepoView } from '../core/engine.ts';
 import { errorText } from '../core/text.ts';
 import type CofferPlugin from './main.ts';
-import { button, buttonRow, message } from './ui.ts';
+import { button, buttonRow, keepPlace, message } from './ui.ts';
 
 /** Fills `box` with the device list in the background, so the rest of the screen is not held up. */
 export function renderDevices(box: HTMLElement, plugin: CofferPlugin): void {
@@ -13,7 +13,7 @@ export function renderDevices(box: HTMLElement, plugin: CofferPlugin): void {
 }
 
 async function load(box: HTMLElement, plugin: CofferPlugin): Promise<void> {
-  box.empty();
+  keepPlace(box, () => box.empty());
   const note = (text: string) => message(box, text, 'coffer-hint');
   if (!plugin.configured()) {
     note('Set up sync to see the devices that share this vault.');
@@ -26,14 +26,16 @@ async function load(box: HTMLElement, plugin: CofferPlugin): Promise<void> {
     // Names for the lines devices are on: asked only when one of them is on a branch.
     const lines = devices.some((d) => d.line) ? await plugin.getEngine().branches().then((l) => l.branches, () => []) : [];
     const on = (d: DeviceStatus) => (d.line ? `On “${lines.find((b) => b.id === d.line)?.name ?? 'a branch'}”` : devices.some((x) => x.line) ? 'On the main line' : '');
-    box.empty();
     const receivesOnly = view.cfg.readOnly;
-    if (receivesOnly) note('This device only receives changes, so it does not report here, and it cannot forget a device.');
-    if (!devices.length) note('No device has reported yet. Each one appears after its next sync.');
     // This device's record is written at most every 30 minutes; when it last synced is known here exactly.
     const seen = (d: DeviceStatus) => (d.isSelf ? { ...d, lastSeen: Math.max(d.lastSeen, plugin.settings.lastSuccess) } : d);
     const linked = new Set(plugin.linkedDevices());
-    for (const d of devices) row(box, seen(d), view, linked.has(d.name), on(d), receivesOnly ? undefined : () => confirmForget(plugin, box, view, d.name));
+    keepPlace(box, () => {
+      box.empty();
+      if (receivesOnly) note('This device only receives changes, so it does not report here, and it cannot forget a device.');
+      if (!devices.length) note('No device has reported yet. Each one appears after its next sync.');
+      for (const d of devices) row(box, seen(d), view, linked.has(d.name), on(d), receivesOnly ? undefined : () => confirmForget(plugin, box, view, d.name));
+    });
   } catch (e) {
     box.empty();
     note(`Could not load the devices: ${errorText(e)}`);
@@ -52,7 +54,7 @@ function row(box: HTMLElement, d: DeviceStatus, view: RepoView, linked: boolean,
   text.createDiv({ cls: 'coffer-device-meta', text: `Last synced ${agoText(view.now - d.lastSeen)}` });
   const status = text.createDiv({ cls: 'coffer-device-status' });
   status.createSpan({ cls: 'coffer-device-dot' });
-  status.createSpan({ text: statusText(d, view.now) });
+  status.createSpan({ text: statusText(d, view.now, true) });
   if (forget && !d.isSelf) button(el, 'Forget', forget).buttonEl.setAttribute('aria-label', `Forget ${d.name}`);
 }
 

@@ -1,12 +1,14 @@
-import { Notice, Platform, Plugin, TFile, TFolder, TextFileView, debounce, setIcon, type SecretStorage } from 'obsidian';
+import { Notice, Platform, Plugin, TFile, TFolder, TextFileView, apiVersion, debounce, setIcon, type SecretStorage } from 'obsidian';
 import { pool, utf8 } from '../core/bytes.ts';
 import { encodeCaptureKey, numbered } from '../core/capture.ts';
 import { DEFAULT_CONFIG, compileExcludes, type SyncConfig } from '../core/config.ts';
-import { forgetDevice, heartbeatDue, writeHeartbeat, type Beat } from '../core/devices.ts';
+import { forgetDevice, heartbeatDue, listDevices, writeHeartbeat, type Beat } from '../core/devices.ts';
 import { LiveLinks, liveDocs } from '../core/live.ts';
 import {
+  NoVaultError,
   PassphraseUnknownError,
   RemovedError,
+  SafetyError,
   StorageGoneError,
   UnverifiedError,
   type Arrival,
@@ -26,7 +28,7 @@ import {
 import { encodeFollow, encodeInvite, ownerLinkFields, type FollowInvite, type MemberChange, type MemberInvite, type MemberKeys } from '../core/members.ts';
 import { createMemberShare, joinShare } from '../core/membership.ts';
 import { ext, fileName, vaultKey } from '../core/paths.ts';
-import type { Repo } from '../core/repo.ts';
+import { Repo } from '../core/repo.ts';
 import { LocalState } from '../core/state.ts';
 import { INBOX } from '../core/suggest.ts';
 import { errorText, firstSentence, plural } from '../core/text.ts';
@@ -42,6 +44,9 @@ import { BranchesModal } from './branches.ts';
 import { ChangeLog, fromEvents, type Why } from './changes.ts';
 import { liveSupported, rtcWire, stunUrl } from './live.ts';
 import { chooseDeferred } from './deferred.ts';
+import { deletesIn } from './deletes.ts';
+import { menuEntries, type MenuEntry } from './filemenu.ts';
+import { GetBackModal } from './getback-ui.ts';
 import { InUse } from './inuse.ts';
 import { checkFollowAddress, expiresIn, followRekey, isUsedError, joinWithInvite, keysOf, mustNotWrite, rekey, rekeySkip, rekeyTest, sharePolicy, standingHere, testKeys, testSendOnlyKeys, withKeys, type KeySet, type RekeyFailure } from './members.ts';
 import { forgetGone, isOffered, lookForOffers, offerKey, offersDue, offersHere, offersIn, offersOf, publishOffer, withdrawOffers, type Offer, type OfferCache } from './offers.ts';
@@ -60,6 +65,7 @@ import {
   folderShares,
   hasStorageAddress,
   isConfigured,
+  journalPath,
   labelOf,
   loadSettings,
   positionPath,
@@ -98,6 +104,7 @@ import {
   SHARES_AT_ONCE,
   syncAll,
   syncable,
+  syncedPaths,
   takeVaultCopies,
   targetsOf,
   vaultPath,
@@ -107,34 +114,46 @@ import {
   type ShareFS,
 } from './shares.ts';
 import { ShareModal, pickTarget } from './sharing.ts';
-import { resolveFirstConflict } from './resolve.ts';
-import { applyRestore, deleteLimitCrossed, describeCleanup, keepDeferred, keepOut, momentLabel, placeRestored, restoreSteps, sameSteps, sentNote, undoSteps, unsent, type Failed, type Skipped, type Step } from './restore.ts';
+import { Journal, reasonOf, reportText, runOf, type Run } from './report.ts';
+import { ReportModal } from './report-ui.ts';
+import { resolveConflict, resolveFirstConflict } from './resolve.ts';
+import { applyRestore, broughtBack, deleteLimitCrossed, describeCleanup, keepDeferred, keepOut, momentLabel, placeRestored, restoreSteps, sameSteps, sentNote, undoSteps, unsent, type Failed, type Skipped, type Step } from './restore.ts';
 import { canSuggest, forgetSent, recordSent, sentBefore } from './suggestions.ts';
 import {
   MAX_COMPARE_BYTES,
   connectError,
   describeFailure,
+  goneVault,
   inShare,
+  keepsChanges,
   keptNote,
   keysMissingProblem,
   lostProblems,
   missingProblem,
   resultProblems,
   RunProgress,
+  sendingAll,
+  sendingOf,
   shareLine,
   statusText,
   summarize,
   targetProblems,
+  type LastHeld,
   type MemberContext,
   type Problem,
+  ribbonButton,
   type RunPlace,
+  type Sender,
   type Snapshot,
+  type Standing,
   type Tone,
   unchangedSince,
 } from './status.ts';
 import { PAST_VIEW, PastVaultView } from './pastvault.ts';
 import { ActivityModal, DeletedModal, RepairModal, RestoreEarlierModal, VerifyModal, VersionsModal } from './timemachine.ts';
-import { paced } from './ui.ts';
+import { TimeLeft } from './timeleft.ts';
+import { paced, stopSaying } from './ui.ts';
+import { Unsent, toSend } from './unsent.ts';
 import { ProblemsModal, SettingsTab } from './views.ts';
 
 type SecretKey = 'accessKeySecret' | 'secretKeySecret' | 'passphraseSecret' | 'webdavPasswordSecret';
@@ -193,10 +212,14 @@ export interface RestoreOutcome {
 interface Tracked {
   /** Why the last sync stopped; cleared by the next one that finishes. */
   failure?: Problem;
+  /** A sync finished since the app started, so what changed here while it was closed was seen. */
+  synced?: boolean;
   /** What the last finished sync left to look at: failed, conflicting or oversized files. */
   found: Problem[];
   /** Files the last finished sync left in storage until asked for, by their path in this place. */
   deferred?: string[];
+  /** The vault, once storage no longer holds it: what it held. */
+  held?: LastHeld;
   /** A shared folder with members: what this device is in it, as of its last sync that got as far as the member list. */
   standing?: MemberStanding;
   /** A shared folder with members: the re-key found not to work on this device, tried again only after a while (`rekeySkip`). */
@@ -220,6 +243,10 @@ const INBOX_EVERY = 60_000;
 const LINKED_DELAY_SECONDS = 2;
 /** A device whose change is no older than this is offered a live link: it listens for two minutes after sending one, and clocks differ. */
 const AWAKE_MS = 5 * 60_000;
+/** Log lines of an engine kept until its place's next run is noted. */
+const LOGGED_KEPT = 5;
+/** Commits of the vault's other devices kept in memory for the status window. */
+const RECENT_KEPT = 100;
 
 /**
  * A timer that runs `run` `slow` seconds after the last call, or `fast` seconds after it while `linked` says so. Which
@@ -239,6 +266,7 @@ function editTimer(linked: () => boolean, slow: number, fast: number, run: () =>
     { cancel: () => (slowly.cancel(), quickly.cancel()) },
   );
 }
+const platformName = () => (Platform.isIosApp ? 'iOS' : Platform.isAndroidApp ? 'Android' : Platform.isMacOS ? 'macOS' : Platform.isWin ? 'Windows' : Platform.isLinux ? 'Linux' : 'Unknown');
 const placeOfRun = (share?: Share): RunPlace => share ?? { id: '' };
 
 export default class CofferPlugin extends Plugin {
@@ -246,6 +274,8 @@ export default class CofferPlugin extends Plugin {
   /** One line for the whole run, such as "Receiving 40 of 249", while a sync moves files; otherwise empty. */
   progress = '';
   running = false;
+  /** How many tasks wait for the running sync to end before they begin (`exclusive`). */
+  queued = 0;
   /** The website is being uploaded. Only one publish runs at a time, however many windows ask. */
   publishing = false;
   private files?: ObsidianFS;
@@ -261,6 +291,10 @@ export default class CofferPlugin extends Plugin {
   private changes = new ChangeLog(() => this.settings.shares);
   private pauses = new Pauses();
   private retries = new Retries();
+  /** What the last syncs did, for a report; read when first needed. */
+  private journal?: Promise<Journal>;
+  /** What each engine logged since its place's last run, already without what is private. */
+  private logged = new Map<string, string[][]>();
   /** Whether a sync started for `why`, or a poll, includes a place: not while it is paused or waits after failing. */
   private gate = { includes: (id: string, why: Why) => this.pauses.includes(id, why) && this.retries.includes(id, why, Date.now()) };
   private changedWhileRunning = false;
@@ -281,13 +315,21 @@ export default class CofferPlugin extends Plugin {
   private heartbeatName = '';
   /** When something last suggested another device may be involved; see nextPollDelay. */
   private lastActivity = Date.now();
+  /** A change was made since the last sync began, so another is due, also when it turns out to have nothing to send. */
   private dirty = false;
+  /** The places with a change made here that no sync has sent yet, for the status line. */
+  private unsent = new Unsent();
+  private settling?: Promise<void>;
+  /** The day the status line was last written on, since what it says of a time depends on it. */
+  private statusDay = '';
   /** Shared folders the vault's other devices offer (offers.ts), as of the last look, and when that was. */
   private offers: OfferCache = new Map();
   private offersLooked = 0;
   private offersLooking?: Promise<void>;
   /** The notice of other people's changes on show, with when it went up and what it tells, by share id (`tellArrivals`). */
   private arrivals?: { notice: Notice; at: number; byShare: Map<string, Arrival[]> };
+  /** What came in lately from the vault's other devices, for the status window, and the branch it came in on. */
+  recent: { line: string; arrivals: Arrival[] } = { line: '', arrivals: [] };
   private progressNotice?: Notice;
   /** Notes shared by a property: what this session already told, so a notice is not repeated at every sync. */
   private told = new Set<string>();
@@ -361,6 +403,7 @@ export default class CofferPlugin extends Plugin {
 
     this.addCommand({ id: 'sync', name: 'Sync now', callback: () => void this.sync(true) });
     this.addCommand({ id: 'status', name: 'Show sync status and problems', callback: () => this.openStatus() });
+    this.addCommand({ id: 'report', name: 'Copy a report for a bug report', callback: () => this.openReport() });
     this.addCommand({ id: 'setup', name: 'Set up sync', callback: () => new SetupModal(this.app, this, 'start').open() });
     this.addCommand({ id: 'force-sync', name: 'Sync now, allowing large deletions in the vault', callback: () => void this.sync(true, true) });
     this.addCommand({
@@ -399,7 +442,7 @@ export default class CofferPlugin extends Plugin {
       name: 'Show recent changes',
       checkCallback: (checking) => {
         if (!this.configured()) return false;
-        if (!checking) pickTarget(this, 'Show recent changes in', (share) => new ActivityModal(this.app, this, share).open());
+        if (!checking) this.openActivity();
         return true;
       },
     });
@@ -408,11 +451,11 @@ export default class CofferPlugin extends Plugin {
       if (!checking) open();
       return true;
     };
+    this.addCommand({ id: 'get-back', name: 'Get something back…', checkCallback: whenConfigured(() => new GetBackModal(this.app, this).open()) });
     this.addCommand({
       id: 'restore-deleted',
       name: 'Restore deleted files',
-      // Notes shared by a property keep every version in the vault's history: restoring goes through the vault.
-      checkCallback: whenConfigured(() => pickTarget(this, 'Restore deleted files from', (share) => new DeletedModal(this.app, this, share).open(), (share) => !share?.property)),
+      checkCallback: whenConfigured(() => this.openDeleted()),
     });
     this.addCommand({
       id: 'rewind',
@@ -507,19 +550,25 @@ export default class CofferPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.workspace.on('file-menu', (menu, file) => {
-        if (!(file instanceof TFolder) || !this.configured()) return;
-        const { share, path } = this.placeOf(file.path);
-        if (share ? !syncable(share, this.lookup) || (path && this.keptOut(share)(`${path}/`)) : this.keptOut()(`${file.path}/`)) return;
-        menu.addItem((item) =>
-          item
-            .setTitle('Restore this folder to an earlier time')
-            .setIcon('history')
-            .onClick(() => new RestoreEarlierModal(this.app, this, file.isRoot() ? '' : file.path).open()),
-        );
+        const { path } = file;
+        const folder = file instanceof TFolder;
+        const from = folder && file.isRoot() ? '' : path;
+        const act: Record<MenuEntry['does'], () => void> = {
+          compare: () => resolveConflict(this, path),
+          history: () => new VersionsModal(this.app, this, path).open(),
+          'restore-earlier': () => new RestoreEarlierModal(this.app, this, from).open(),
+          'restore-deleted': () => {
+            const at = this.placeOf(from);
+            new DeletedModal(this.app, this, at.share, at.path).open();
+          },
+        };
+        const entries = menuEntries({ path, folder, syncs: this.syncedPaths()(path, folder) }, (p) => lookup(this.app, p) instanceof TFile);
+        for (const e of entries) menu.addItem((item) => item.setTitle(e.title).setIcon(e.icon).onClick(act[e.does]));
       }),
     );
 
     this.register(() => this.stopPoll());
+    this.register(stopSaying);
     this.register(() => void this.live?.close());
     this.register(() => window.clearTimeout(this.retryTimer));
     // A sync an edit scheduled must not run once the plugin is disabled, or beside the next copy of it after an update.
@@ -538,16 +587,27 @@ export default class CofferPlugin extends Plugin {
         if (this.running) this.changedWhileRunning = true;
         else this.schedule();
       };
+      // The files an event is about, for what waits to be sent. Files in a folder renamed or deleted have events of their own.
+      const edited = (...paths: string[]) => {
+        for (const path of paths) {
+          const { share, path: inside } = this.placeOf(path);
+          if (inside) this.unsent.note(keyOf(share), inside);
+          for (const id of this.propertyOf(path)) this.unsent.note(id, path);
+        }
+        void this.settleUnsent();
+      };
       // Each event also tells the next sync of the place it is in what to look at; see ChangeLog.
       this.registerEvent(
         this.app.vault.on('create', (file) => {
           // A new folder holds nothing yet: files put in it come with events of their own.
           changed(file instanceof TFile ? [this.changes.file(file.path), ...this.propertyOf(file.path)] : []);
+          if (file instanceof TFile) edited(file.path);
         }),
       );
       this.registerEvent(
         this.app.vault.on('modify', (file) => {
           changed(this.changes.file(file.path), this.propertyOf(file.path));
+          edited(file.path);
         }),
       );
       // Obsidian reads a note's properties a moment after it changes: a sync that ran before it did may not have added it.
@@ -555,7 +615,11 @@ export default class CofferPlugin extends Plugin {
         this.app.metadataCache.on('changed', (file) => {
           const share = this.propertyShare();
           if (!share || !this.catalog.ready() || !isNote(file.path)) return;
-          if (this.surveys.get(share.id)?.shared.has(vaultKey(file.path)) || this.catalog.says(file.path, share.property)) changed(share.id);
+          if (this.surveys.get(share.id)?.shared.has(vaultKey(file.path)) || this.catalog.says(file.path, share.property)) {
+            changed(share.id);
+            this.unsent.note(share.id, file.path);
+            void this.settleUnsent();
+          }
         }),
       );
       this.registerEvent(
@@ -567,7 +631,10 @@ export default class CofferPlugin extends Plugin {
             for (const s of gone) s.missing = true;
             if (gone.length) void this.saveSettings().then(() => this.report());
             changed(places, this.propertyIds());
-          } else changed(this.changes.file(file.path), this.propertyOf(file.path));
+          } else {
+            changed(this.changes.file(file.path), this.propertyOf(file.path));
+            edited(file.path);
+          }
         }),
       );
       this.registerEvent(
@@ -577,7 +644,10 @@ export default class CofferPlugin extends Plugin {
             // A shared folder renamed or moved in Obsidian takes its share along.
             if (followRename(this.settings.shares, oldPath, file.path).length) void this.saveSettings();
             changed(places, this.propertyIds());
-          } else changed(this.changes.file(oldPath), this.changes.file(file.path), this.propertyOf(oldPath), this.propertyOf(file.path));
+          } else {
+            changed(this.changes.file(oldPath), this.changes.file(file.path), this.propertyOf(oldPath), this.propertyOf(file.path));
+            edited(oldPath, file.path);
+          }
         }),
       );
       this.registerEvent(this.app.workspace.on('file-open', (file) => void this.inUse.fileOpened(file)));
@@ -611,7 +681,13 @@ export default class CofferPlugin extends Plugin {
     this.engines.clear();
     this.files = undefined;
     // A place that stopped only receiving owes a sync for what it kept back.
-    if (this.targets().some((share) => !this.receivesOnly(share) && this.tracked(share).found.some((p) => p.id === 'unsent'))) this.dirty = true;
+    for (const share of this.targets()) {
+      const kept = this.receivesOnly(share) ? undefined : this.tracked(share).found.find((p) => p.id === 'unsent');
+      if (!kept) continue;
+      this.dirty = true;
+      for (const path of kept.files ?? []) this.unsent.note(keyOf(share), this.placeOf(path).path);
+    }
+    void this.settleUnsent();
     this.applySchedule();
     this.updateStatus();
   }
@@ -698,6 +774,7 @@ export default class CofferPlugin extends Plugin {
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = undefined;
       this.armPoll();
+      if (this.statusDay && this.statusDay !== new Date().toDateString()) this.updateStatus(true);
       void this.poll();
     }, delay);
   }
@@ -768,6 +845,11 @@ export default class CofferPlugin extends Plugin {
     return placeOf(this.settings.shares, path);
   }
 
+  /** Tells whether the file or folder at a vault path syncs with a place that can be reached. */
+  syncedPaths(): (path: string, folder?: boolean) => boolean {
+    return syncedPaths(this.settings, this.lookup, (share) => this.keptOut(share));
+  }
+
   private host(): EngineHost {
     this.files ??= new ObsidianFS(this.app, this.settings.syncConfigDir, () => folderShares(this.settings.shares).map((s) => s.folder));
     this.notes ??= new ObsidianFS(this.app, false, () => []);
@@ -787,10 +869,22 @@ export default class CofferPlugin extends Plugin {
     let e = this.engines.get(keyOf(share));
     if (!e) {
       const pending = share ? '' : this.secret(this.pendingPassphrase());
+      const timeLeft = new TimeLeft();
       e = makeEngine(this.host(), share, {
-        onProgress: (p) => this.showProgress(placeOfRun(share), `${p.phase === 'upload' ? 'Sending' : 'Receiving'} ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`, p.total),
+        onProgress: (p) => {
+          const text = `${p.phase === 'upload' ? 'Sending' : 'Receiving'} ${p.done.toLocaleString()} of ${p.total.toLocaleString()}`;
+          const left = timeLeft.after(p, Date.now());
+          this.showProgress(placeOfRun(share), left ? `${text} · ${left}` : text, p.total);
+        },
         ...(pending && { nextPassphrase: pending, onPassphrase: (p: string) => this.settlePassphrase(p) }),
         keep: (key, entry, here) => this.inUse.wants(vaultPath(share, key), entry.mtime, here),
+        ...(!share && {
+          onOtherVault: () => {
+            this.forgetCommits();
+            void this.saveData(this.settings);
+          },
+        }),
+        log: (message) => this.logged.set(keyOf(share), [...(this.logged.get(keyOf(share)) ?? []), reasonOf(message)].slice(-LOGGED_KEPT)),
       });
       this.engines.set(keyOf(share), e);
     }
@@ -875,9 +969,58 @@ export default class CofferPlugin extends Plugin {
     return this.targets().some((share) => this.tracked(share).failure?.id === 'offline');
   }
 
-  /** Whether files were changed here since the last sync began, so that it has not sent them yet. */
+  private sender(share?: Share): Sender {
+    return { ...this.tracked(share), readOnly: (share ?? this.settings).readOnly, changed: this.unsent.waits(keyOf(share)) };
+  }
+
+  /** What the changes made here are, of the vault and its shared folders together (`Standing`). */
+  private sending(): Standing['sending'] {
+    return sendingAll(this.sender(), this.targets().flatMap((share) => (share ? [this.sender(share)] : [])));
+  }
+
+  /** Whether a change made here was not sent yet. */
   waiting(): boolean {
-    return this.dirty;
+    return this.sending() === 'waits';
+  }
+
+  /**
+   * Looks at the files changed since the last look, and says so on the status line when one of them is to be sent. It
+   * asks storage nothing. Once a place has a change to send, further ones there are not looked at.
+   */
+  private settleUnsent(): Promise<void> {
+    this.settling ??= (async () => {
+      try {
+        if (await this.unsent.settle((id, paths) => this.owes(id, paths), () => this.running)) this.updateStatus(true);
+      } finally {
+        this.settling = undefined;
+      }
+    })();
+    return this.settling;
+  }
+
+  /** Whether the next sync of the place `id` has something to send for any of `paths`, files in it that changed. */
+  private async owes(id: string, paths: Set<string>): Promise<boolean> {
+    const share = this.targets().find((x) => keyOf(x) === id);
+    if ((id && !share) || !this.configured() || keepsChanges(this.sender(share))) return false;
+    try {
+      const engine = this.getEngine(share);
+      const maxBytes = this.settings.maxFileSizeMB * (1 << 20) || Infinity;
+      const files: { key: string; here: TFile['stat'] | null }[] = [];
+      for (const path of paths) {
+        const at = vaultPath(share, path);
+        if (engine.ignores(path) || (share?.property && !this.propertyOf(at).includes(id) && !this.catalog.says(at, share.property))) continue;
+        const file = lookup(this.app, at);
+        const here = file instanceof TFile ? file.stat : null;
+        if (!here || here.size <= maxBytes) files.push({ key: vaultKey(path), here });
+      }
+      if (!files.length) return false;
+      const held = await engine.held();
+      const left = new Set(this.tracked(share).deferred);
+      return files.some((f) => toSend(f.here, held.get(f.key), left.has(f.key)));
+    } catch {
+      // Its keys are not here: a problem of its own says so.
+      return false;
+    }
   }
 
   /** Everything the user should know about, worst first; a shared folder's problems say which folder. */
@@ -891,7 +1034,7 @@ export default class CofferPlugin extends Plugin {
   statusLine(): { text: string; tone: Tone } {
     if (!this.configured()) return { text: 'Not set up', tone: 'off' };
     if (this.running) return { text: this.progress || 'Syncing…', tone: 'busy' };
-    return statusText(this.problems(), this.settings.lastSuccess, this.tracked().failure?.id === 'offline');
+    return statusText(this.problems(), { lastSuccess: this.settings.lastSuccess, offline: this.tracked().failure?.id === 'offline', sending: this.sending(), settings: this.settings.syncConfigDir }, Date.now());
   }
 
   /** One line for a shared folder in settings: where the running sync is with it, or how its last one went. */
@@ -899,11 +1042,12 @@ export default class CofferPlugin extends Plugin {
     const state = this.running ? this.run.stateOf(share.id) : undefined;
     if (state) return { text: state === 'syncing' ? 'Syncing…' : 'Waiting to sync', tone: 'busy' };
     const t = this.tracked(share);
-    return shareLine(this.problemsOf(share), t.standing, share.lastSuccess, t.failure?.id === 'offline');
+    return shareLine(this.problemsOf(share), t.standing, { lastSuccess: share.lastSuccess, offline: t.failure?.id === 'offline', sending: sendingOf(this.sender(share)) }, Date.now());
   }
 
   private updateStatus(lineOnly = false): void {
     const { text, tone } = this.statusLine();
+    this.statusDay = new Date().toDateString();
     if (this.statusEl) {
       const on = this.settings.branchName && this.configured() ? ` · on “${this.settings.branchName}”` : '';
       this.statusEl.setText(`${tone === 'critical' ? `⚠ ${text}` : `Sync: ${text}`}${on}`);
@@ -911,10 +1055,14 @@ export default class CofferPlugin extends Plugin {
       this.statusEl.toggleClass('is-warning', tone === 'warning');
     }
     if (this.ribbonEl) {
-      const icon = tone === 'critical' || tone === 'warning' ? 'alert-triangle' : 'refresh-cw';
+      const { icon, label } = ribbonButton({ text, tone }, this.running ? undefined : this.sending());
       if (icon !== this.ribbonIcon) setIcon(this.ribbonEl, (this.ribbonIcon = icon));
-      this.ribbonEl.setAttribute('aria-label', tone === 'critical' || tone === 'warning' ? `Sync: ${text}` : 'Sync now');
+      this.ribbonEl.setAttribute('aria-label', label);
       this.ribbonEl.toggleClass('coffer-alert', tone === 'critical');
+      // Phones list the ribbon in a menu made from these, which has no public API; without them it stays "Sync now".
+      const { items } = this.app.workspace.leftRibbon as unknown as { items?: { buttonEl?: HTMLElement; icon: string; title: string }[] };
+      const item = Array.isArray(items) ? items.find((x) => x.buttonEl === this.ribbonEl) : undefined;
+      if (item) Object.assign(item, { icon, title: label });
     }
     for (const l of this.listeners) l(lineOnly);
   }
@@ -967,6 +1115,16 @@ export default class CofferPlugin extends Plugin {
     new ProblemsModal(this.app, this).open();
   }
 
+  /** Who changed what, each with Undo, after asking where when there are shared folders. */
+  openActivity(): void {
+    pickTarget(this, 'Show recent changes in', (share) => new ActivityModal(this.app, this, share).open());
+  }
+
+  /** The same for deleted files. Notes shared by a property keep every version in the vault's history: restoring goes through the vault. */
+  openDeleted(): void {
+    pickTarget(this, 'Restore deleted files from', (share) => new DeletedModal(this.app, this, share).open(), (share) => !share?.property);
+  }
+
   /** Conflict copies stay on the list until the user deletes or renames them. */
   private pruneConflictCopies(share?: Share): void {
     const rec = share ?? this.settings;
@@ -1010,9 +1168,8 @@ export default class CofferPlugin extends Plugin {
     if (!renamed && !heartbeatDue(this.lastHeartbeat, Date.now(), seq)) return;
     const beat = (this.lastHeartbeat = { time: Date.now(), seq });
     try {
-      const platform = Platform.isIosApp ? 'iOS' : Platform.isAndroidApp ? 'Android' : Platform.isMacOS ? 'macOS' : Platform.isWin ? 'Windows' : Platform.isLinux ? 'Linux' : 'Unknown';
       const view = await look();
-      beat.seq = await writeHeartbeat(view, { platform, version: this.manifest.version });
+      beat.seq = await writeHeartbeat(view, { platform: platformName(), version: this.manifest.version });
       this.heartbeatName = name;
       if (renamed) await forgetDevice(view, renamed);
     } catch {
@@ -1127,7 +1284,12 @@ export default class CofferPlugin extends Plugin {
 
   /** Runs `task` once no sync is running, keeping syncs off until it ends. `label` is the status meanwhile. */
   private async exclusive<T>(label: string, task: () => Promise<T>): Promise<T> {
-    while (this.running) await sleep(250);
+    if (this.running) {
+      this.queued++;
+      this.updateStatus(true);
+      while (this.running) await sleep(250);
+      this.queued--;
+    }
     this.running = true;
     this.progress = label;
     this.updateStatus();
@@ -1144,6 +1306,8 @@ export default class CofferPlugin extends Plugin {
     this.progress = '';
     this.run.clear();
     this.updateStatus();
+    // What changed while it ran was its own doing, or an edit it did not send.
+    void this.settleUnsent();
     if (this.changedWhileRunning) this.schedule();
   }
 
@@ -1165,6 +1329,7 @@ export default class CofferPlugin extends Plugin {
       : this.changes.take(share, why, share ? { folderMissing: !(lookup(this.app, share.folder) instanceof TFolder) } : { settingsDue: this.files?.configListingDue() ?? true });
     // What the sharer removed goes for everyone as a deletion they confirmed, whatever else changed.
     const allowDeletes = share?.property ? [...rec.restored, ...share.removed] : rec.restored;
+    this.unsent.started(keyOf(share));
     let r: SyncResult;
     let at = 0;
     let shared: Problem[] = [];
@@ -1176,6 +1341,11 @@ export default class CofferPlugin extends Plugin {
     } catch (e) {
       // These come after the member list was read, so what it says of this device is known.
       if (hasMembers(share) && (e instanceof RemovedError || e instanceof UnverifiedError)) t.standing = standingHere(share, await engine.memberStanding().catch(() => undefined)) ?? t.standing;
+      if (!share && (e instanceof StorageGoneError || e instanceof NoVaultError)) {
+        t.held ??= await this.lastHeld().catch(() => undefined);
+        // What a device that only receives finds when it starts, where a running one finds the vault gone.
+        if (t.held) throw new StorageGoneError();
+      }
       throw e;
     }
     if (hasMembers(share)) t.standing = standingHere(share, await engine.memberStanding());
@@ -1185,6 +1355,11 @@ export default class CofferPlugin extends Plugin {
     if (!share && (r.pulled || r.deletedLocal)) this.files?.forgetConfigListing();
     if (receivedChanges(r)) this.noteActivity();
     t.failure = undefined;
+    t.held = undefined;
+    t.synced = true;
+    this.unsent.sent(keyOf(share));
+    // A file that is here and could not be sent still waits.
+    for (const e of r.errors) if (lookup(this.app, vaultPath(share, e.path))) this.unsent.note(keyOf(share), e.path);
     t.deferred = r.deferred;
     // Large files no longer in use leave this device; storage keeps them.
     if (this.inUse.on() && this.inUse.ready() && !share?.property && !r.errors.length) {
@@ -1210,6 +1385,12 @@ export default class CofferPlugin extends Plugin {
     }
     if (!share) await this.vaultChores();
     if (!share) this.liveAfter(r, at);
+    if (!share) {
+      const line = engine.lineId();
+      // Another vault than last time, as after a device started again, has none of the old one's branches.
+      if (!line) this.settings.branchName = '';
+      this.recent = { line, arrivals: [...(line === this.recent.line ? this.recent.arrivals : []), ...r.arrived].slice(-RECENT_KEPT) };
+    }
     // A followed folder has no storage keys to change.
     if (hasMembers(share) && !share.followUrl) await this.takeRekey(share, engine);
     if (share && canSuggest(share)) forgetSent(share, r.unsent);
@@ -1286,13 +1467,16 @@ export default class CofferPlugin extends Plugin {
   private failed(share: Share | undefined, e: unknown): Problem {
     const t = this.tracked(share);
     t.failure = describeFailure(e, this.memberContext(share), !!share);
+    if (!share && e instanceof StorageGoneError) t.failure = goneVault(t.failure, t.held, this.settings.lastSuccess, this.receivesOnly(), Date.now());
+    if (e instanceof SafetyError) t.failure.deletes = deletesIn(share, e.files, share && this.selfIn(share).member);
     this.changes.failed(share);
+    this.unsent.failed(keyOf(share));
     if (pausesOn(e)) {
       this.pauses.pause(keyOf(share));
       this.retries.reset(keyOf(share));
     } else {
-      // Storage found gone is asked again by the same engine: a new one would open it afresh, and in storage emptied
-      // altogether start a new vault.
+      // Storage found gone is asked again by the same engine: a new one, when this device's state is damaged or not saved
+      // yet, would take emptied storage for a place to start a vault.
       if (!(e instanceof StorageGoneError)) this.engines.delete(keyOf(share));
       this.retries.failed(keyOf(share), Date.now());
     }
@@ -1332,6 +1516,8 @@ export default class CofferPlugin extends Plugin {
       }
       // A place's failure is taken in as it ends, so its row says so while the others still sync.
       const failures = new Map<string, Problem>();
+      const began = new Map<string, number>();
+      const took = new Map<string, number>();
       const outcomes = await syncAll(
         this.settings,
         this.lookup,
@@ -1340,10 +1526,12 @@ export default class CofferPlugin extends Plugin {
         {
           planned: (targets) => this.run.plan(targets.map(placeOfRun)),
           started: (share) => {
+            began.set(keyOf(share), Date.now());
             this.run.start(placeOfRun(share));
             this.showRun();
           },
           ended: (share, error) => {
+            took.set(keyOf(share), Math.max(0, Date.now() - began.get(keyOf(share))!));
             if (error !== undefined) failures.set(keyOf(share), this.failed(share, error));
             this.run.end(placeOfRun(share));
             this.showRun();
@@ -1359,6 +1547,17 @@ export default class CofferPlugin extends Plugin {
       if (manual && !inline) this.announce(outcomes, out.problem);
       this.tellArrivals(outcomes);
       await this.saveData(this.settings);
+      await this.note(
+        outcomes.map((o) => {
+          const id = keyOf(o.target);
+          const at = { at: began.get(id)!, why, ms: took.get(id)!, place: id };
+          const log = this.logged.get(id);
+          this.logged.delete(id);
+          if ('error' in o) return runOf(at, { problem: this.tracked(o.target).failure!, error: o.error }, log);
+          const r = o.target ? inVault(o.target, o.result) : o.result;
+          return runOf(at, { sent: r.pushed, received: r.pulled, deletedHere: r.deletedLocal, deletedThere: r.deletedRemote, merged: r.merged, copies: r.conflictCopies.length, errors: r.errors }, log);
+        }),
+      );
       return out;
     } finally {
       this.run.clear();
@@ -1367,6 +1566,61 @@ export default class CofferPlugin extends Plugin {
       this.progressNotice = undefined;
       this.armRetry();
       this.report();
+    }
+  }
+
+  private journalFile(): PluginState {
+    return new PluginState(this.app, journalPath(this.pluginDir()));
+  }
+
+  private readJournal(): Promise<Journal> {
+    return (this.journal ??= this.journalFile().load().catch(() => null).then((text) => Journal.parse(text)));
+  }
+
+  /** Adds what a sync's places did to the journal, which is written only when one of them did or met something. */
+  private async note(runs: Run[]): Promise<void> {
+    const journal = await this.readJournal();
+    const worth = runs.map((r) => journal.add(r)).some(Boolean);
+    // Best effort: the next run writes it whole again.
+    if (worth) await this.journalFile().save(journal.serialize()).catch(() => undefined);
+  }
+
+  openReport(): void {
+    new ReportModal(this.app, this).open();
+  }
+
+  /** What to copy into a bug report. `others` is how many other devices the vault has, when known (`otherDevices`). */
+  async bugReport(others?: number): Promise<string> {
+    const notes = this.app.vault.getFiles();
+    const st = await this.savedState().catch(() => undefined);
+    let bytes = 0;
+    for (const e of st?.remote.values() ?? []) bytes += e.size;
+    return reportText(
+      {
+        now: Date.now(),
+        coffer: this.manifest.version,
+        obsidian: apiVersion,
+        platform: platformName(),
+        configured: this.configured(),
+        settings: this.settings,
+        here: { files: notes.length, bytes: notes.reduce((n, f) => n + f.stat.size, 0) },
+        there: st?.vaultId ? { files: st.remote.size, bytes } : undefined,
+        others,
+        problems: this.problems(),
+      },
+      await this.readJournal(),
+    );
+  }
+
+  /** How many other devices sync the vault, as storage says; undefined when it can not be asked now. */
+  async otherDevices(): Promise<number | undefined> {
+    const engine = this.configured() && !this.tracked().failure ? this.getEngine() : undefined;
+    // Before the first sync, asking would open storage, which starts a vault where there is none.
+    if (!engine?.position()) return undefined;
+    try {
+      return (await listDevices(await engine.view())).filter((d) => !d.isSelf).length;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1451,12 +1705,88 @@ export default class CofferPlugin extends Plugin {
    */
   async acceptStorage(share?: Share): Promise<void> {
     await this.exclusive('Carrying on from storage…', () => this.getEngine(share).acceptStorage());
+    // Its commits are numbered anew.
+    delete this.settings.activitySeen[share?.id ?? this.getEngine().lineId()];
+    if (!share) this.recent = { line: '', arrivals: [] };
     new Notice(
       share?.property
         ? `Carrying on from storage as it is now in “${share.property}”. Nothing is deleted; where files differ, your notes are sent again.`
         : `Carrying on from storage as it is now${share ? ` in “${share.folder}”` : ''}. Nothing is deleted; where files differ, both versions are kept.`,
     );
     await this.sync(true);
+  }
+
+  /** The vault's sync state as this device last saved it. */
+  private async savedState(): Promise<LocalState> {
+    return LocalState.parse(await new PluginState(this.app, statePath(this.pluginDir())).load());
+  }
+
+  /** What the vault held as of this device's last sync; undefined when it synced none. */
+  private async lastHeld(): Promise<LastHeld | undefined> {
+    const st = await this.savedState();
+    if (!st.vaultId) return undefined;
+    const left: string[] = [];
+    for (const path of st.remote.keys()) {
+      if (st.synced.has(path) || lookup(this.app, path)) continue;
+      // Obsidian's index leaves out the settings folder, which this device may have and not sync.
+      if (path.startsWith(`${this.app.vault.configDir}/`) && (await this.app.vault.adapter.exists(path))) continue;
+      left.push(path);
+    }
+    return { files: st.remote.size, left };
+  }
+
+  /** How many files of the vault that storage no longer holds were only there, and are not here now either. */
+  onlyInStorage(): number {
+    return (this.tracked().held?.left ?? []).filter((path) => !lookup(this.app, path)).length;
+  }
+
+  /**
+   * Forgets what this device knew of the vault in storage, and only that, so that its next sync starts one when storage
+   * holds none (`SyncEngine.load`). Never while a sync runs: that would save it again.
+   */
+  private async forgetVault(): Promise<void> {
+    const s = this.settings;
+    this.engines.delete('');
+    await new PluginState(this.app, statePath(this.pluginDir())).remove();
+    s.lost = { current: [], earlier: [] };
+    s.branchName = '';
+    this.forgetCommits();
+    const t = this.tracked();
+    t.failure = t.held = undefined;
+    await this.saveData(s);
+  }
+
+  /** What was noted of the vault's commits by their numbers, which say nothing about another vault's. */
+  private forgetCommits(): void {
+    const { activitySeen, shares } = this.settings;
+    const ids = new Set(shares.map((x) => x.id));
+    for (const place of Object.keys(activitySeen)) if (!ids.has(place)) delete activitySeen[place];
+    this.recent = { line: '', arrivals: [] };
+    this.lastHeartbeat = undefined;
+  }
+
+  /**
+   * After storage was emptied, and the user said so: starts a new vault there from the files here. When a vault is back
+   * by now, that one is used instead. `begin` is asked once no sync is running: false calls it off, with nothing done.
+   */
+  async startAgain(begin: () => boolean): Promise<void> {
+    const back = await this.exclusive('Starting again…', async () => {
+      if (!begin()) return undefined;
+      if (await Repo.exists(this.store())) return true;
+      await this.forgetVault();
+      return false;
+    });
+    if (back === undefined) return;
+    if (back) new Notice('The vault is back in storage, so this device carries on with it. Nothing was written over.', 10_000);
+    void this.sync(true);
+  }
+
+  /** Setup chose storage that holds no vault: `keep` puts its settings in place, and what was synced before is forgotten with them. */
+  async startVault(keep: () => Promise<void>): Promise<void> {
+    await this.exclusive('Setting up…', async () => {
+      await keep();
+      await this.forgetVault();
+    });
   }
 
   /** Slow (key derivation at the vault's cost), so callers make it before the tap that copies it: phones only allow a clipboard write inside the tap. */
@@ -1669,6 +1999,7 @@ export default class CofferPlugin extends Plugin {
       if (!share.property) await rejoin(this.host(), share, this.localKeys(), remote);
       this.surveys.delete(share.id);
       s.shares = s.shares.filter((x) => x.id !== share.id);
+      delete s.activitySeen[share.id];
       const inUse = this.secretsInUse();
       for (const k of SHARE_SECRETS) {
         const name = share[k];
@@ -1949,10 +2280,10 @@ export default class CofferPlugin extends Plugin {
   }
 
   /**
-   * The file at `path` inside `share` as it is now, any editor of it saved first: its size and time, and its bytes when
-   * small enough to compare; undefined when there is none.
+   * The file at `path` inside `share`, or in the vault, as it is now, any editor of it saved first: its size and time,
+   * and its bytes when small enough to compare; undefined when there is none.
    */
-  async currentFile(share: Share, path: string): Promise<Snapshot | undefined> {
+  async currentFile(share: Share | undefined, path: string): Promise<Snapshot | undefined> {
     const { fs } = this.scope(share);
     const at = (await this.localPaths(share)).get(vaultKey(path)) ?? path;
     await this.saveEditorOf(fs.pathOf(at));
@@ -2039,6 +2370,15 @@ export default class CofferPlugin extends Plugin {
     const rest = (share.autoAccept ?? []).filter((id) => id !== member);
     share.autoAccept = on ? [...rest, member] : rest;
     this.tracked(share).inboxLeft = undefined;
+    // Not `saveSettings`, which makes every engine again.
+    await this.saveData(this.settings);
+  }
+
+  /** Notes that “Show recent changes” has shown `place` (`Settings.activitySeen`) up to commit `seq`. */
+  async keepSeen(place: string, seq: number): Promise<void> {
+    const { activitySeen } = this.settings;
+    if (activitySeen[place] === seq) return;
+    activitySeen[place] = seq;
     // Not `saveSettings`, which makes every engine again.
     await this.saveData(this.settings);
   }
@@ -2179,11 +2519,16 @@ export default class CofferPlugin extends Plugin {
   async publishSite(prepared: Prepared, store: RemoteStore, onProgress: (done: number, total: number) => void): Promise<void> {
     if (this.publishing) throw new Error('The website is already being published.');
     this.publishing = true;
+    const { site } = this.settings;
     try {
       const { publishPrepared } = await import('../publish/publish.ts');
-      await publishPrepared(store, prepared, { onProgress });
-      this.settings.site.lastPublished = Date.now();
+      // Kept before it begins, so that one cut short by the app closing is known as well.
+      site.unfinished = Date.now();
       // Not `saveSettings`, which would take the engine away from a sync that is running.
+      await this.saveData(this.settings);
+      await publishPrepared(store, prepared, { onProgress });
+      site.lastPublished = Date.now();
+      site.unfinished = 0;
       await this.saveData(this.settings);
     } finally {
       this.publishing = false;
@@ -2253,13 +2598,15 @@ export default class CofferPlugin extends Plugin {
     });
   }
 
-  /** Puts `version` in place of the file at vault path `path`, or brings it back if there is none; the next sync sends it, unless the place only receives. */
-  async restoreVersion(path: string, version: Version): Promise<void> {
-    const entry = version.entry;
-    if (!entry) return;
+  /**
+   * Puts what `make` gives in place of the file at vault path `path`, or makes the file, with syncs held off. What an
+   * open editor of it holds is saved and sent first, so that it stays in the version history. False when `make` gives
+   * nothing: then nothing was written.
+   */
+  private replaceFile(path: string, make: (engine: SyncEngine) => Promise<Uint8Array | undefined>): Promise<boolean> {
     const { share, path: inside } = this.placeOf(path);
     const { engine, fs } = this.scope(share);
-    await this.exclusive('Restoring…', async () => {
+    return this.exclusive('Restoring…', async () => {
       await this.saveEditorOf(path).catch(() => undefined);
       // What the file holds now stays in its version history only once it has synced: send it first.
       const pending = async () => {
@@ -2270,9 +2617,33 @@ export default class CofferPlugin extends Plugin {
         await this.syncHeld(true, false, true, 'manual');
         if (await pending()) throw new Error(`“${fileName(path)}” has changes on this device that could not sync, and restoring now would lose them. Sync, then restore.`);
       }
-      await this.writeFile(share, inside, await engine.readVersion(entry));
+      const data = await make(engine);
+      if (data) await this.writeFile(share, inside, data);
+      return !!data;
     });
-    new Notice(`Restored “${fileName(path)}” as it was ${momentLabel(version.time, Date.now())}.${this.receivesOnly(share) ? ` ${sentNote(1, true)}` : ''}`);
+  }
+
+  /** Puts `version` in place of the file at vault path `path`, or brings it back if there is none; the next sync sends it, unless the place only receives. */
+  async restoreVersion(path: string, version: Version): Promise<void> {
+    const { entry } = version;
+    if (!entry) return;
+    await this.replaceFile(path, (engine) => engine.readVersion(entry));
+    this.tellRestored(path, `Restored “${fileName(path)}” as it was ${momentLabel(version.time, Date.now())}.`);
+  }
+
+  /**
+   * As `restoreVersion`, for `places` places of `version` brought back into the note as it was `shown`: `text` is the
+   * note with them. False when the note is no longer as it was shown, and nothing was written.
+   */
+  async bringBack(path: string, version: Version, shown: Snapshot, text: string, places: number): Promise<boolean> {
+    const { share, path: inside } = this.placeOf(path);
+    const done = await this.replaceFile(path, async () => (unchangedSince(shown, await this.currentFile(share, inside)) ? utf8.encode(text) : undefined));
+    if (done) this.tellRestored(path, broughtBack(places, path, version.time, Date.now()));
+    return done;
+  }
+
+  private tellRestored(path: string, text: string): void {
+    new Notice(`${text}${this.receivesOnly(this.placeOf(path).share) ? ` ${sentNote(1, true)}` : ''}`);
   }
 
   /** Brings deleted files of the vault, or of `share`, back where they were, or beside whatever has their name now. */

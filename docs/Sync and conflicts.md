@@ -62,6 +62,7 @@ Turn on **Only receive changes** at setup, or under **Settings → Coffer → St
 ## Safety checks
 
 - A sync that would delete more than 10 files and half of the vault stops and asks first. Run **Sync now, allowing large deletions in the vault** to go on.
+- If your storage was emptied, or the bucket or folder name in the settings was changed, sync stops and writes nothing. Once the storage or the name is right again, **Look again** carries on. If the old data is not coming back, **Start again from this device's files…** makes a new synced vault from one device. Older versions and deleted files are then gone. Your other devices combine with it at their next sync, and nothing on them is deleted.
 - Run **Check synced data for damage** to test what storage holds.
 
 Next: [[History and restore]].

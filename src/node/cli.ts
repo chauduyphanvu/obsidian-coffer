@@ -11,6 +11,7 @@ import { BRANCHES_SINCE, MAIN_NAME, findBranch, takeRows, type Branch } from '..
 import { conflictOriginal, ext, vaultKey } from '../core/paths.ts';
 import { Repo } from '../core/repo.ts';
 import { listVersions } from '../core/retention.ts';
+import { LocalState } from '../core/state.ts';
 import { errorText, plural } from '../core/text.ts';
 import { TooOldError, listActivity, listCommits, listDeleted, operationAt, planRestore, planUndo, tableAt, type Activity, type PastVault } from '../core/timeline.ts';
 import { inUse, linksIn } from '../core/view.ts';
@@ -75,11 +76,16 @@ const USAGE = `Usage: node coffer.js <command> [--config=coffer.json]
   suggest [path]...      a member who reads and sends suggestions: sync, then send the notes changed here to the
                          owner's device, which takes each in or leaves it out. Without paths, every note that
                          sync says it did not send
-  sync [--force] [--keep-days=N]
-                         sync the vault once. --keep-days, with sync.deferAboveMB set: a file over that size is
-                         kept on this device only while in use, which is changed in the last N days or linked
-                         from a note changed in the last N days. Such a file is downloaded without fetch, and
-                         the others over that size are removed from this device; storage keeps them all
+  sync [--force] [--new-vault] [--keep-days=N]
+                         sync the vault once. When storage no longer holds the vault this device synced there, it
+                         stops and writes nothing; --new-vault then starts a new vault there from the files here.
+                         Older versions, deleted files and files that were only in storage are gone with the old
+                         one; other devices combine with the new one at their next sync, which deletes nothing on
+                         them. While storage holds a vault, --new-vault changes nothing. --keep-days, with
+                         sync.deferAboveMB set: a file over that size is kept on this device only while in use,
+                         which is changed in the last N days or linked from a note changed in the last N days.
+                         Such a file is downloaded without fetch, and the others over that size are removed from
+                         this device; storage keeps them all
   fetch <path>...        download files that sync.deferAboveMB leaves in storage: set it under "sync" in
                          coffer.json to a size in MB above which files are not downloaded (0, the default,
                          downloads everything); sync lists the ones left, and one fetched syncs like any other
@@ -187,7 +193,7 @@ const VALUED = ['config', 'poll', 'interval', 'limit', 'vault', 'at', 'keep-days
 /** Each command's options besides --config (and --help and --version, which stop any command). */
 const OPTIONS: Record<string, string[]> = {
   join: ['vault'],
-  sync: ['force', 'keep-days'],
+  sync: ['force', 'new-vault', 'keep-days'],
   fetch: [],
   evict: [],
   capture: ['name'],
@@ -243,6 +249,7 @@ const STATE_DIR = '.coffer';
 const FORCE_HINT = 'to delete them anyway, run sync --force';
 const READ_ONLY_HINT = 'if these keys may only read, set "readOnly": true under "sync" in the config file, so this device only receives';
 const ACCEPT_HINT = 'if storage was put back to a backup or an older copy on purpose, run accept-storage to carry on from it as it is now';
+const NEW_VAULT_HINT = 'find out why before anything else; if the vault is not coming back, run sync --new-vault to start a new one there from the files here';
 const WATCH_SETTLE_MS = 3000;
 /** Export holds each file whole while it writes it: files above this size one at a time, the others a few at a time. */
 const EXPORT_ALONE = 16 << 20;
@@ -259,6 +266,8 @@ let memberNote: string | undefined;
 /** What a device that lost its shared folder does to join it again, and with which link: set with the config, as it names its files. */
 let newLink = 'invite';
 let rejoin = '';
+/** Storage no longer holds the vault, and this device may start a new one there. */
+const mayStartNew = (e: unknown) => e instanceof StorageGoneError && !receivesOnly && !shareName;
 const refusedWriting = (e: unknown) => !receivesOnly && !shareName && /HTTP 403\b|AccessDenied/.test(errorText(e));
 
 /** What to do about a sync that stopped for a reason of a shared folder with members. */
@@ -291,6 +300,15 @@ function makeStore(remote: CliConfig['remote'] | MemberRemote, firstRun: boolean
     return openRemote({ type: 'webdav', url: remote.url, username: creds?.webdavUser ?? remote.username, password: key('webdavPassword', 'COFFER_WEBDAV_PASSWORD') });
   }
   return openRemote({ ...remote, pathStyle: remote.pathStyle ?? true, prefix: remote.prefix ?? '', accessKey: key('accessKey', 'COFFER_ACCESS_KEY'), secretKey: key('secretKey', 'COFFER_SECRET_KEY') });
+}
+
+/** Whether this device's saved state names a vault it synced. One that cannot be read names none. */
+async function syncedBefore(stateFile: string): Promise<boolean> {
+  try {
+    return !!LocalState.parse(await new FileState(stateFile).load()).vaultId;
+  } catch {
+    return false;
+  }
 }
 
 /** The website's location, with keys of its own from the environment: `create` makes a folder that is not there yet. */
@@ -885,7 +903,7 @@ async function status(
   for (const d of devices ?? []) {
     const about = [d.platform, d.version && `v${d.version}`].filter(Boolean).join(' ');
     const on = d.line !== v.st.line?.id ? `, on ${d.line ? `the branch "${lineName(d.line)}"` : 'the main line'}` : '';
-    say(`  ${d.name}${d.isSelf ? ' (this device)' : ''}${about ? `, ${about}` : ''}${on}, last synced ${agoText(v.now - d.lastSeen)}: ${statusText(d, v.now)}`);
+    say(`  ${d.name}${d.isSelf ? ' (this device)' : ''}${about ? `, ${about}` : ''}${on}, last synced ${agoText(v.now - d.lastSeen)}: ${statusText(d, v.now, true)}`);
   }
   say(`files left in storage: ${left.length ? `${left.length}, which fetch downloads` : 'none'}`);
   for (const f of left) say(`  ${f.path} (${sizeLabel(f.size)})`);
@@ -1015,6 +1033,10 @@ async function main(): Promise<number> {
     warn(`this device only receives changes, so ${WRITES[command]}; run ${command} from a device that sends them`);
     return 1;
   }
+  if (flags.has('new-vault') && (member || receivesOnly)) {
+    warn(member ? '--new-vault does not work on a shared folder with members: only its owner can start it again' : 'this device only receives changes, so it cannot start a new vault; run sync --new-vault from a device that sends them');
+    return 1;
+  }
   let store = makeStore(cli.remote, !existsSync(stateFile) && !looks, member?.storage);
 
   if (command === 'check') {
@@ -1024,8 +1046,10 @@ async function main(): Promise<number> {
   }
 
   const passphrase = member ? '' : env('COFFER_PASSPHRASE');
-  // Opening empty storage makes a vault, so a short passphrase is refused there. Only a short one pays the request to look.
-  if (passphrase.length < MIN_PASSPHRASE && !member && !receivesOnly && !looks && !(await Repo.exists(store))) {
+  const startsNew = flags.has('new-vault') && !(await Repo.exists(store));
+  // Opening empty storage makes a vault, so a short passphrase is refused there, unless this device synced one there
+  // before, which it then says is gone. Only a short one pays the request to look.
+  if (passphrase.length < MIN_PASSPHRASE && !member && !receivesOnly && !looks && (startsNew || (!(await syncedBefore(stateFile)) && !(await Repo.exists(store))))) {
     throw new Error(`a new vault needs a passphrase of at least ${MIN_PASSPHRASE} characters, and COFFER_PASSPHRASE has ${passphrase.length}`);
   }
   const fs = new NodeFS(vault);
@@ -1141,6 +1165,8 @@ async function main(): Promise<number> {
   };
 
   if (command === 'sync') {
+    // Only here, with everything the command can be refused for behind it.
+    if (startsNew) await rm(stateFile, { force: true });
     const r = await syncNow({ force: flags.has('force') });
     if (used && !r.errors.length) {
       const out = await engine.evict();
@@ -1210,6 +1236,7 @@ async function main(): Promise<number> {
         warn(`${stamp()} ${why}`);
         if (e instanceof SafetyError) warn(`${stamp()} ${FORCE_HINT}`);
         if (e instanceof HistoryError) warn(`${stamp()} ${ACCEPT_HINT}`);
+        if (mayStartNew(e)) warn(`${stamp()} ${NEW_VAULT_HINT}`);
         if (e instanceof BranchClosedError) warn(`${stamp()} run branch switch main, then watch again`);
         if (refusedWriting(e)) warn(`${stamp()} ${READ_ONLY_HINT}`);
         const hint = memberHint(e);
@@ -1485,6 +1512,7 @@ main().then(
   (e) => {
     warn(errorText(e));
     if (e instanceof HistoryError) warn(ACCEPT_HINT);
+    if (mayStartNew(e)) warn(NEW_VAULT_HINT);
     if (e instanceof SafetyError) warn(FORCE_HINT);
     if (e instanceof BranchClosedError) warn('run branch switch main');
     if (refusedWriting(e)) warn(READ_ONLY_HINT);

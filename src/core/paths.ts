@@ -21,13 +21,26 @@ export function ext(path: string): string {
   return path.slice(extensionDot(path) + 1).toLowerCase();
 }
 
+/** A device's name as a conflict copy's name holds it, where not every character may stand. */
+export const deviceInName = (device: string) => device.replace(/[^\w-]+/g, '_');
+
 /** Where this device's side of a conflict is kept: `a/b.md` → `a/b (conflict laptop 20260102-150405).md`, then `… 2).md`. */
 export function conflictCopyName(key: string, device: string, time: Date, n = 1): string {
   const two = (x: number) => String(x).padStart(2, '0');
   const stamp = `${time.getFullYear()}${two(time.getMonth() + 1)}${two(time.getDate())}-${two(time.getHours())}${two(time.getMinutes())}${two(time.getSeconds())}`;
   const dot = extensionDot(key);
-  return `${key.slice(0, dot)} (conflict ${device.replace(/[^\w-]+/g, '_')} ${stamp}${n > 1 ? ` ${n}` : ''})${key.slice(dot)}`;
+  return `${key.slice(0, dot)} (conflict ${deviceInName(device)} ${stamp}${n > 1 ? ` ${n}` : ''})${key.slice(dot)}`;
 }
 
+const CONFLICT = / \(conflict ([\w-]+) (\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?: \d+)?\)(?=(\.[^./]*)?$)/;
+
 /** The file a conflict copy was made from: the inverse of `conflictCopyName`. */
-export const conflictOriginal = (copy: string) => copy.replace(/ \(conflict [\w-]+ \d{8}-\d{6}(?: \d+)?\)(?=(\.[^./]*)?$)/, '');
+export const conflictOriginal = (copy: string) => copy.replace(CONFLICT, '');
+
+/** Which device a conflict copy's name says made it (as `deviceInName` writes it) and when, by that device's clock; undefined for any other file. */
+export function conflictMaker(copy: string): { device: string; time: number } | undefined {
+  const m = CONFLICT.exec(copy);
+  if (!m) return undefined;
+  const [year, month, day, hour, minute, second] = m.slice(2, 8).map(Number);
+  return { device: m[1], time: new Date(year, month - 1, day, hour, minute, second).getTime() };
+}

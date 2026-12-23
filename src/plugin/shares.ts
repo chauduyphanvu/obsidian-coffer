@@ -1,14 +1,15 @@
 // Shared folders: which engine a path belongs to, how each engine is built, and syncing them in one run.
 // No Obsidian import, so it runs under plain Node tests.
 import { pool } from '../core/bytes.ts';
-import { compileExcludes } from '../core/config.ts';
-import { SyncEngine, type EngineOptions, type SyncResult } from '../core/engine.ts';
+import { compileExcludes, type SyncConfig } from '../core/config.ts';
+import { NoVaultError, SyncEngine, type EngineOptions, type SyncResult } from '../core/engine.ts';
 import { vaultKey } from '../core/paths.ts';
 import { plural } from '../core/text.ts';
 import { MissingFolderError, ScopedFS, below, isAtOrInside, isInside, type FolderFS } from '../core/scopedfs.ts';
 import { parseMemberKeys, type MemberKeys } from '../core/members.ts';
+import { Repo } from '../core/repo.ts';
 import { LocalState } from '../core/state.ts';
-import type { LocalFS, RemoteStore, StateStore } from '../core/types.ts';
+import { readOnlyStore, type LocalFS, type RemoteStore, type StateStore } from '../core/types.ts';
 import type { RemoteSpec } from '../stores/open.ts';
 import { PropertyFS, allowed, type Catalog } from './byproperty.ts';
 import {
@@ -168,6 +169,23 @@ export function locationClash(s: Settings, share?: Share): string {
 export const syncable = (s: Share, secret: SecretLookup) => !s.missing && isConfigured(s, secret);
 
 /**
+ * Tells whether the file or folder at a vault path syncs: sync is set up, the shared folder it is in can sync here, and
+ * it is not left out. `keptOut` gives what a place leaves out, by its own paths; each place is asked once.
+ */
+export function syncedPaths(s: Settings, secret: SecretLookup, keptOut: (share?: Share) => (path: string) => boolean): (path: string, folder?: boolean) => boolean {
+  if (!isConfigured(s, secret)) return () => false;
+  const kept = new Map<Share | undefined, (path: string) => boolean>();
+  return (at, folder = false) => {
+    const { share, path } = placeOf(s.shares, at);
+    if (share && !syncable(share, secret)) return false;
+    if (share && !path) return true;
+    let out = kept.get(share);
+    if (!out) kept.set(share, (out = keptOut(share)));
+    return !out(folder ? `${path}/` : path);
+  };
+}
+
+/**
  * After a share's sync failed. A missing folder pauses the share until the user chooses: if it came back empty, or
  * an empty one were made with its name, the next sync would take every file in it for deleted.
  */
@@ -200,7 +218,7 @@ export type ShareFS = LocalFS & { pathOf(path: string): string };
  * A shared folder with members opens with this device's keys to it, and keeps the member list it accepted in a file
  * of its own, which nothing that resets its sync state touches.
  */
-export function makeEngine(h: EngineHost, share: Share | undefined, extra: Pick<EngineOptions, 'onProgress' | 'now' | 'nextPassphrase' | 'onPassphrase' | 'keep'> = {}): { engine: SyncEngine; fs: ShareFS } {
+export function makeEngine(h: EngineHost, share: Share | undefined, extra: Pick<EngineOptions, 'onProgress' | 'now' | 'log' | 'nextPassphrase' | 'onPassphrase' | 'keep' | 'onOtherVault'> = {}): { engine: SyncEngine; fs: ShareFS } {
   const s = h.settings;
   if (share?.property) return propertyEngine(h, share, extra);
   // A folder of '' would be the whole vault.
@@ -226,7 +244,7 @@ export function makeEngine(h: EngineHost, share: Share | undefined, extra: Pick<
  * again whatever storage holds otherwise (`sendOnly`), and leaves a shared note alone while its properties no longer
  * say it is shared (`only`).
  */
-function propertyEngine(h: EngineHost, share: Share, extra: Pick<EngineOptions, 'onProgress' | 'now'>): { engine: SyncEngine; fs: PropertyFS } {
+function propertyEngine(h: EngineHost, share: Share, extra: Pick<EngineOptions, 'onProgress' | 'now' | 'log'>): { engine: SyncEngine; fs: PropertyFS } {
   if (!h.notes) throw new Error('Notes shared by a property are sent only from Obsidian, which reads their properties.');
   const config = propertyConfig(h.settings, h.configDir, h.pluginDir);
   const fs = new PropertyFS({ inner: h.notes.files, catalog: h.notes.catalog, share: () => share, excluded: compileExcludes(config.exclude) });
@@ -353,6 +371,65 @@ export function mountHint(folder: string, n: number, receivesOnly: boolean): str
   return receivesOnly
     ? `${has} ${one ? 'It stays' : 'They stay'} on this device and ${one ? 'is' : 'are'} not sent, because this device only receives changes; ${same}`
     : `${has} ${one ? 'It is' : 'They are'} added to the shared folder, so everyone who shares it sees ${one ? 'it' : 'them'}; ${same}`;
+}
+
+/** How many files the synced vault holds, how many this one does, and how many of these the synced vault lacks. */
+export interface JoinCount {
+  there: number;
+  here: number;
+  missing: number;
+}
+
+/**
+ * Counts by path what joining puts together. A file or folder whose name starts with a dot is left out on both sides:
+ * nobody sees it in the vault, and every vault has a settings folder, a new and empty one too.
+ */
+export function joinCount(there: Iterable<string>, here: Iterable<string>): JoinCount {
+  const seen = (paths: Iterable<string>) => new Set([...paths].map(vaultKey).filter((key) => !/(^|\/)\./.test(key)));
+  const [synced, mine] = [seen(there), seen(here)];
+  let missing = 0;
+  for (const key of mine) if (!synced.has(key)) missing++;
+  return { there: synced.size, here: mine.size, missing };
+}
+
+/**
+ * Looks at the synced vault in `store` before this one joins it: what joining would add to it, or undefined when that is
+ * nothing. `fs` and `config` are this vault's, as they will sync. Nothing is written to storage, a missing vault is an
+ * error rather than made, and nothing is kept on this device.
+ */
+export async function lookBeforeJoining(store: RemoteStore, passphrase: string, fs: LocalFS, config: SyncConfig): Promise<JoinCount | undefined> {
+  if (!(await Repo.exists(store))) throw new NoVaultError();
+  const nowhere: StateStore = { load: () => Promise.resolve(null), save: () => Promise.resolve() };
+  const engine = new SyncEngine({ fs, store: readOnlyStore(store), stateStore: nowhere, passphrase, config: { ...config, readOnly: true } });
+  const excluded = compileExcludes(config.exclude);
+  const most = config.maxFileSizeMB * (1 << 20) || Infinity;
+  const here = (await fs.list()).filter((f) => f.size <= most && !excluded(vaultKey(f.path))).map((f) => f.path);
+  if (!joinCount([], here).here) {
+    // Nothing to compare, so the file list is left to the first sync: opening the vault says whether the passphrase is right.
+    await engine.documents();
+    return undefined;
+  }
+  const { st } = await engine.view();
+  const count = joinCount(st.remote.keys(), here);
+  return count.missing ? count : undefined;
+}
+
+/** What to ask before this vault, named `vault`, joins a synced one that lacks files it holds: the words, and the button that goes on. */
+export function joinQuestion(vault: string, c: JoinCount, receivesOnly: boolean): { text: string; hint: string; join: string } {
+  const one = c.missing === 1;
+  const all = c.missing === c.here;
+  const lacks = c.here === 1 ? '1 file, which is not in it' : `${c.here.toLocaleString()}, and ${all ? 'none of them are' : `${c.missing.toLocaleString()} of them ${one ? 'is' : 'are'} not`} in it`;
+  return {
+    text:
+      `The synced vault holds ${c.there ? plural(c.there, 'file') : 'no files yet'}. This vault, “${vault}”, holds ${lacks}. ` +
+      (receivesOnly
+        ? "Joining brings the synced vault's files in here. What is only here stays on this device and is not sent, because this device only receives changes."
+        : `Joining sends ${one ? 'it' : all ? 'them' : 'those'} to all your devices.`),
+    hint:
+      (c.here > c.missing ? 'Files with the same name in both are compared, and both versions are kept when they differ. ' : '') +
+      'Nothing is deleted. If this is the wrong vault, cancel, make a new, empty vault in Obsidian, and set up Coffer there.',
+    join: receivesOnly ? `Join and keep ${one ? 'it' : 'them'} here` : 'Join and combine them',
+  };
 }
 
 /** An id for a new share: names its state file and secrets, so only a-z and 0-9. */

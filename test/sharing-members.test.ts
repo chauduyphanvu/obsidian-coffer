@@ -491,11 +491,12 @@ test('a share with members that stopped, or a device removed from it, says what 
 
 test('a member’s device waiting for the owner’s says so on its row, and its unsent files say when they go', () => {
   const waiting = { waiting: true, owner: 'Vu' };
-  assert.deepEqual(shareLine([], waiting, 0, false), { text: "Waiting for Vu's device to confirm", tone: 'warning' });
-  assert.equal(shareLine([], { waiting: true, owner: '' }, 0, false).text, "Waiting for the owner's device to confirm");
+  const never = { lastSuccess: 0, offline: false };
+  assert.deepEqual(shareLine([], waiting, never, 0), { text: "Waiting for Vu's device to confirm", tone: 'warning' });
+  assert.equal(shareLine([], { waiting: true, owner: '' }, never, 0).text, "Waiting for the owner's device to confirm");
   const critical = describeFailure(new RemovedError());
-  assert.equal(shareLine([critical], waiting, 0, false).text, critical.title, 'a problem that stops it comes first');
-  assert.match(shareLine([], { waiting: false, owner: 'Vu' }, 0, false).text, /Not synced yet/);
+  assert.equal(shareLine([critical], waiting, never, 0).text, critical.title, 'a problem that stops it comes first');
+  assert.match(shareLine([], { waiting: false, owner: 'Vu' }, never, 0).text, /Not synced yet/);
   const r = { errors: [], tooLarge: [], unsent: ['Family/a.md'] };
   assert.match(resultProblems(r, [], 100, 'Vu')[0].detail, /once Vu's device confirms it/);
   assert.match(resultProblems(r, [], 100)[0].detail, /Turn off Only receive changes/);

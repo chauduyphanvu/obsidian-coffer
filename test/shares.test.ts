@@ -289,6 +289,17 @@ test('scoped: a shared folder whose name the file system gives in the other Unic
   }
 });
 
+test('what an engine logs reaches the plugin, for the vault and for a shared folder', async () => {
+  const { a, sa } = await sharing();
+  for (const place of [undefined, sa]) {
+    a.states.get(statePath(PLUGIN_DIR, place?.id))!.data = '{"cut';
+    const lines: string[] = [];
+    await makeEngine(a.host, place, { log: (m) => lines.push(m) }).engine.sync();
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^This device's sync state could not be read/);
+  }
+});
+
 test('two people share a folder under different names: files flow both ways and never reach either vault\'s storage', async () => {
   const { a, b, sa, sb } = await sharing();
   assert.equal(a.fs.text('Shared/t1.md'), 'from B');

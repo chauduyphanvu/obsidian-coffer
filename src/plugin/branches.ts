@@ -7,7 +7,7 @@ import { errorText, plural } from '../core/text.ts';
 import type CofferPlugin from './main.ts';
 import type { LineOutcome } from './main.ts';
 import { momentLabel } from './restore.ts';
-import { button, buttonRow, field, message } from './ui.ts';
+import { button, buttonRow, field, guideLink, keepPlace, message } from './ui.ts';
 
 /** How many files a merge's review lists by name before it only counts the rest. */
 const LISTED = 60;
@@ -64,12 +64,20 @@ export class BranchesModal extends Modal {
     this.contentEl.empty();
   }
 
+  /** Empties the window for the next screen, which is under `title`, or the one on show. */
+  private clear(title?: string): void {
+    keepPlace(this.contentEl, () => {
+      this.contentEl.empty();
+      if (title) this.setTitle(title);
+    });
+  }
+
   /** Runs one thing, with every button off meanwhile, and shows what it throws. Resolves to undefined when it failed. */
   private async run<T>(what: string, task: () => Promise<LineOutcome<T>>): Promise<LineOutcome<T> | undefined> {
     if (this.busy) return undefined;
     this.busy = true;
     const c = this.contentEl;
-    c.empty();
+    this.clear();
     message(c, what, 'coffer-hint');
     try {
       const out = await task();
@@ -85,7 +93,7 @@ export class BranchesModal extends Modal {
 
   private fail(text: string): void {
     const c = this.contentEl;
-    c.empty();
+    this.clear();
     message(c, text);
     button(buttonRow(c), 'Back', () => this.list());
   }
@@ -98,14 +106,14 @@ export class BranchesModal extends Modal {
 
   private async list(): Promise<void> {
     const c = this.contentEl;
-    c.empty();
-    this.setTitle('Branches');
+    this.clear('Branches');
     c.createEl('p', {
       cls: 'coffer-intro',
       text:
         'A branch is a second line of this vault’s history. A device on it has the branch’s files and syncs with the other devices on it, while the rest carry on as before. ' +
         'Merging brings the changes across; closing a branch drops it.',
     });
+    guideLink(c, 'What is a branch?', 'branches');
     if (!this.plugin.configured()) return void message(c, 'Set up sync first.', 'coffer-hint');
     const loading = c.createDiv({ cls: 'coffer-hint', text: 'Loading…' });
     let l: BranchList;
@@ -187,8 +195,7 @@ export class BranchesModal extends Modal {
 
   private async confirmUpgrade(): Promise<void> {
     const c = this.contentEl;
-    c.empty();
-    this.setTitle('Upgrade this vault for branches?');
+    this.clear('Upgrade this vault for branches?');
     message(c, 'Checking the other devices…', 'coffer-hint');
     let old: { name: string; version: string }[];
     try {
@@ -196,7 +203,7 @@ export class BranchesModal extends Modal {
     } catch (e) {
       return this.fail(errorText(e));
     }
-    c.empty();
+    this.clear();
     if (old.length) {
       c.createEl('p', { cls: 'coffer-intro', text: `Not yet. ${old.length === 1 ? 'Another device runs' : 'Other devices run'} a version of Coffer from before branches, which could no longer open the vault afterwards:` });
       const list = c.createEl('ul');
@@ -238,7 +245,7 @@ export class BranchesModal extends Modal {
     const d = out?.value;
     if (!d) return;
     const c = this.contentEl;
-    c.empty();
+    this.clear();
     const from = d.from === MAIN_NAME ? 'the main line' : `“${d.from}”`;
     const into = d.into ? `“${b.name}”` : 'the main line';
     this.setTitle(`Merge ${from} into ${into}`);
@@ -274,7 +281,7 @@ export class BranchesModal extends Modal {
     const done = `Merged: ${mergeSummary({ taken: res.taken, removed: res.removed, merged: res.merged, copies: res.copies.length }).toLowerCase()}.`;
     if (res.skipped.length) {
       const c = this.contentEl;
-      c.empty();
+      this.clear();
       message(c, `${done} ${plural(res.skipped.length, 'file')} changed here while the merge was worked out and ${res.skipped.length === 1 ? 'was' : 'were'} left as ${res.skipped.length === 1 ? 'it is' : 'they are'}: ${res.skipped.slice(0, 10).join(', ')}. Merge again to take ${res.skipped.length === 1 ? 'it' : 'them'}.`, 'coffer-hint');
       const row = buttonRow(c);
       button(row, 'Back', () => this.list());
@@ -287,8 +294,7 @@ export class BranchesModal extends Modal {
 
   private confirmClose(b: Branch, on: string[]): void {
     const c = this.contentEl;
-    c.empty();
-    this.setTitle(`Close “${b.name}”?`);
+    this.clear(`Close “${b.name}”?`);
     c.createEl('p', {
       cls: 'coffer-intro',
       text:

@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Repo } from '../src/core/repo.ts';
 import { LocalState } from '../src/core/state.ts';
-import { listActivity, type Activity } from '../src/core/timeline.ts';
-import { sameContent, type Entry } from '../src/core/types.ts';
+import { listActivity, operationAt, type Activity, type Operation } from '../src/core/timeline.ts';
+import { sameContent, type Change, type Commit, type Entry } from '../src/core/types.ts';
 import { MemoryStore } from '../src/stores/memory.ts';
-import { SimStore } from '../src/testing/netsim.ts';
-import { ActivityPages, activityRows, arrivalLine, memberEvents, memberName, savedBy, whoLabel, type Self } from '../src/plugin/activity.ts';
+import { SimStore, rng } from '../src/testing/netsim.ts';
+import {
+  ActivityPages, FEW_ROWS, activityRows, arrivalLine, memberEvents, memberName, newAbove, operationRows, recentArrivals, savedBy, settingsLine, spanLabel, whoLabel,
+  type OperationRow, type Self,
+} from '../src/plugin/activity.ts';
+import { timeLabel } from '../src/plugin/restore.ts';
 import type { Member, MemberChange } from '../src/core/members.ts';
 import type { Arrival } from '../src/core/engine.ts';
 import { Device, TEST_CONFIG, memberShare } from './helpers.ts';
@@ -181,6 +185,147 @@ test('the Activity rows: a row per change with its files, changed first, and a r
   ]);
 });
 
+const NOTHING = { added: [], changed: [], deleted: [] };
+/** Commits as `listActivity` lists them, newest first, numbered from `from` down and as many seconds apart as each says. */
+function log(from: number, ...commits: (Partial<Activity> & { after?: number })[]): Activity[] {
+  let time = 1_800_000_000_000;
+  return commits.map(({ after = 5, ...c }, i) => ({ seq: from - i, time: (time -= after * 1000), device: 'phone', ...NOTHING, ...c }));
+}
+const ALL = { more: false, isSettings: (path: string) => path.startsWith('.obsidian/') };
+const mac: Self = { device: 'mac', changes: [] };
+const shown = (r: OperationRow) => [r.seq, r.first, r.text, r.files.map((f) => `${f.kind} ${f.path} @${f.seq}`)];
+
+test('a row for what one device sent together says what it came to for each file, and which commit made the version of it to show', () => {
+  const rows = operationRows(
+    log(
+      9,
+      { changed: ['a.md'], deleted: ['edited, then gone.md', 'here briefly.md'], added: ['back.md'] },
+      { changed: ['new.md', 'edited, then gone.md'] },
+      { added: ['new.md', 'here briefly.md'], changed: ['a.md'], deleted: ['back.md'] },
+      { changed: ['old.md'], after: 61 },
+      { device: 'mac', changed: ['old.md'] },
+    ),
+    mac,
+    ALL,
+  );
+  assert.deepEqual(rows.map(shown), [
+    [9, 7, '1 added, 2 changed, 1 deleted', ['changed a.md @9', 'changed back.md @9', 'added new.md @8', 'deleted edited, then gone.md @9']],
+    [6, 6, '1 changed', ['changed old.md @6']],
+    [5, 5, '1 changed', ['changed old.md @5']],
+  ]);
+  assert.deepEqual(rows.map((r) => [r.who, r.here]), [['phone', false], ['phone', false], ['This device', true]]);
+});
+
+test('a row says when it began once it took more than a minute, and otherwise only when it ended', () => {
+  const typed = (...after: number[]) => operationRows(log(9, ...after.map((s) => ({ changed: ['a.md'], after: s }))), mac, ALL);
+  const [long] = typed(0, 50, 50);
+  assert.equal(spanLabel(long, '14:11'), `${timeLabel(long.time - 100_000)} to 14:11`);
+  const [short] = typed(0, 30, 30);
+  assert.deepEqual([short.first, spanLabel(short, '14:11')], [7, '14:11']);
+});
+
+test('a member change among commits sent together does not part them: it is a row of its own beside theirs', () => {
+  const members = { before: [m('lanlanla', 'Lan', 'write')], after: [] };
+  const rows = operationRows(log(9, { changed: ['a.md'] }, { members }, { added: ['b.md'] }, { members, device: 'mac' }), mac, ALL);
+  assert.deepEqual(rows.map((r) => [r.seq, r.first, r.who, r.text, r.here]), [
+    [9, 7, 'phone', '1 added, 1 changed', false],
+    [8, 8, '', 'Lan was removed', false],
+    [6, 6, '', 'Lan was removed', true],
+  ]);
+});
+
+test('what cancels itself out has no row, unless its beginning is still to be loaded', () => {
+  const items = log(9, { deleted: ['x.md'] }, { added: ['x.md'] }, { added: ['kept.md'] });
+  assert.deepEqual(operationRows(items.slice(0, 2), mac, ALL), []);
+  assert.deepEqual(operationRows(items.slice(0, 2), mac, { ...ALL, more: true }).map(shown), [[9, 8, 'no files changed', []]]);
+  assert.deepEqual(operationRows(items, mac, ALL).map(shown), [[9, 7, '1 added', ['added kept.md @7']]]);
+});
+
+test('settings files are gathered on a line of their own', () => {
+  const settings = Array.from({ length: 12 }, (_, i) => `.obsidian/plugins/p${String(i).padStart(2, '0')}/data.json`);
+  const [r] = operationRows(log(9, { changed: ['a.md', ...settings.slice(1)], added: settings.slice(0, 1) }), mac, ALL);
+  assert.deepEqual([r.text, r.files.map((f) => f.path), r.settings.length], ['1 added, 12 changed', ['a.md'], 12]);
+  assert.deepEqual([settingsLine(12, true), settingsLine(12, false), settingsLine(1, false)], ['and 12 settings files', '12 settings files', '1 settings file']);
+});
+
+test('each row of the Activity screen is what Undo on it takes back, on any log and in pages of any size', async () => {
+  const DEVICES = [['mac', 'vuvuvuvu'], ['phone', 'vuvuvuvu'], ['phone', 'lanlanla'], ['tablet', undefined]] as const;
+  const cfg = new Device('mac', new MemoryStore(), { now: 0 }).config;
+  for (let seed = 1; seed <= 6; seed++) {
+    const random = rng(seed);
+    const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)];
+    const repo = await Repo.open(new MemoryStore(), 'test passphrase', { kdfIterations: TEST_CONFIG.kdfIterations!, chunk: TEST_CONFIG.chunk! });
+    const files = new Map<string, Entry>();
+    const commits: Commit[] = [];
+    let time = 1_800_000_000_000;
+    let by = pick(DEVICES);
+    for (let seq = 1; seq <= 70; seq++) {
+      if (random() < 0.25) by = pick(DEVICES);
+      time += pick([5_000, 30_000, 60_000, 60_001, 600_000, -20_000]);
+      const kind = random();
+      const c: Commit = { seq, device: by[0], time, changes: [], ...(by[1] && { signer: by[1], sig: 's', listSeq: 0 }) };
+      if (kind < 0.12) Object.assign(c, { moved: true, changes: [...files].slice(0, 2).map(([path, entry]): Change => ({ path, entry })) });
+      else if (kind < 0.24) Object.assign(c, { moved: true, members: { gen: seq, members: [m('vuvuvuvu', `Vu ${seq}`, 'owner')], earlier: [] } });
+      else {
+        for (const path of new Set([pick(['a.md', 'b.md', 'c.md']), pick(['b.md', 'd.md'])])) {
+          const entry = files.has(path) && random() < 0.4 ? null : { size: 1, mtime: 1, chunks: [{ id: pick(['x', 'y', 'z']), pack: 'p', off: 0, len: 1, size: 1 }] };
+          c.changes.push({ path, entry });
+          if (entry) files.set(path, entry);
+          else files.delete(path);
+        }
+      }
+      assert.ok(await repo.writeCommit(c));
+      commits.push(c);
+    }
+    const last = commits.length;
+    const ops = new Map<number, Operation>();
+    for (const c of commits) if (!c.moved) ops.set(c.seq, await operationAt(repo, last, cfg, c.seq));
+    const kindOf = (ch: Operation['changes'][number]) => (!ch.before ? 'added' : ch.after ? 'changed' : 'deleted');
+
+    for (const limit of [1, 2, 7, Infinity]) {
+      const pages = new ActivityPages(async () => repo, (r, beforeSeq) => listActivity(r, last, cfg, { limit, beforeSeq }));
+      while (await pages.next()) {
+        const rows = operationRows(pages.items, mac, { ...ALL, more: pages.more }).filter((r) => r.who);
+        const oldest = pages.items.findLast((a) => !a.members)?.seq ?? Infinity;
+        const where = `seed ${seed}, pages of ${limit}, ${pages.items.length} loaded`;
+        for (const r of rows) {
+          const op = ops.get(r.seq)!;
+          assert.equal(op.seq, r.seq, where);
+          // Only the last row can still grow.
+          if (op.first < oldest) {
+            assert.deepEqual([r, r.first, pages.more], [rows.at(-1), oldest, true], where);
+            continue;
+          }
+          assert.equal(r.first, op.first, where);
+          const left = new Map(op.changes.map((ch) => [ch.path, kindOf(ch)]));
+          for (const f of r.files) {
+            assert.equal(f.kind, left.get(f.path) ?? 'changed', where);
+            left.delete(f.path);
+            assert.equal(f.seq, commits.findLast((c) => c.seq <= r.seq && !c.moved && c.changes.some((ch) => ch.path === f.path) && pages.items.some((a) => a.seq === c.seq && [...a.added, ...a.changed, ...a.deleted].includes(f.path)))!.seq, where);
+          }
+          assert.deepEqual([...left], [], `${where}: Undo would change a file the row does not name`);
+        }
+        const named = new Set(rows.map((r) => r.seq));
+        for (const op of ops.values()) if (op.changes.length && op.seq >= oldest) assert.ok(named.has(op.seq), `${where}: no row for ${op.first} to ${op.seq}`);
+      }
+    }
+  }
+});
+
+test('a line stands under what is new since the list was last shown here, and only when some of it was made elsewhere', () => {
+  const rows = (...made: [number, boolean][]) => made.map(([seq, here]) => ({ seq, here }) as OperationRow);
+  const three = rows([9, true], [8, false], [5, true], [3, false]);
+  assert.equal(newAbove(three, undefined, 9), undefined, 'the first time');
+  assert.equal(newAbove(three, 9, 9), undefined, 'nothing new');
+  assert.equal(newAbove(three, 8, 9), undefined, 'only this device’s own');
+  assert.equal(newAbove(three, 7, 9), 2);
+  assert.equal(newAbove(three, 5, 9), 2);
+  assert.equal(newAbove(three, 4, 9), 3);
+  assert.equal(newAbove(three, 2, 9), undefined, 'what was shown before is not loaded yet');
+  assert.equal(newAbove(three, 10, 9), undefined, 'the history ends before it: another storage since');
+  assert.equal(newAbove([], 4, 9), undefined);
+});
+
 test('the notice after a sync names who else changed how many files, together, and stays quiet for this device’s own member', () => {
   const a = (signer: string | undefined, name: string, paths: string[], device = 'phone'): Arrival => ({ seq: 1, time: 1, device, ...(signer && { signer, name }), paths });
   const self: Self = { member: 'vuvuvuvu', device: 'mac', changes: [] };
@@ -228,6 +373,32 @@ test('activity pages continue where the last one stopped, and a page still loadi
   assert.deepEqual(pages.items, []);
 });
 
+test('leaving out this device’s changes loads on until there are enough others, a few pages at most', async () => {
+  const history = (others: (seq: number) => boolean) =>
+    new ActivityPages(
+      async () => 'look',
+      async (_: string, before = 1000) => ({
+        items: [1, 2, 3].map((i) => ({ seq: before - i, time: (before - i) * 1e6, device: others(before - i) ? 'phone' : 'mac', ...NOTHING, changed: ['a.md'] })),
+        next: before - 3,
+      }),
+    );
+  const others = (pages: ActivityPages<string>) => operationRows(pages.items, mac, { ...ALL, more: pages.more }).filter((r) => !r.here).length;
+  const go = async (pages: ActivityPages<string>, after = 0) => {
+    let drawn = 0;
+    await pages.nextFew(() => others(pages) >= after + FEW_ROWS, () => {
+      assert.ok(pages.loading, 'drawn as loading');
+      drawn++;
+    });
+    return [pages.items.length / 3, others(pages), drawn];
+  };
+  const most = history((seq) => seq % 6 !== 0);
+  assert.deepEqual(await go(most), [4, 10, 4]);
+  assert.deepEqual(await go(most, 10), [8, 20, 4]);
+  const none = history(() => false);
+  assert.deepEqual(await go(none), [5, 0, 5]);
+  assert.deepEqual(await go(none), [10, 0, 5]);
+});
+
 test('activity for the vault, or a legacy shared folder, reads device names, through the same steps the screen takes', async () => {
   const clock = { now: 1_800_000_000_000 };
   const net = new SimStore(new MemoryStore(() => clock.now));
@@ -243,4 +414,43 @@ test('activity for the vault, or a legacy shared folder, reads device names, thr
   const { repo, st } = await a.engine.view();
   const { items } = await listActivity(repo, st.lastSeq, a.config);
   assert.deepEqual(activityRows(items, { device: 'mac', changes: [] }).map((x) => [x.who, x.text]), [['desktop-1', '1 changed'], ['This device', '1 added']]);
+  b.fs.files.delete('a.md');
+  b.fs.put('b.md', 'b\n');
+  await b.sync();
+  assert.deepEqual((await a.sync()).arrived.map((x) => [[...x.paths].sort(), x.deleted]), [[['a.md', 'b.md'], ['a.md']]]);
+});
+
+test('what came in lately from the other devices, newest first, a line for what each sent in one go', () => {
+  const now = 1_800_000_000_000;
+  const min = 60_000;
+  const from = (device: string, ago: number, ...paths: string[]): Arrival => ({ seq: 1, time: now - ago, device, paths });
+  const gone = new Set(['Old name.md', 'Deleted.md']);
+  const lines = (...arrivals: Arrival[]) =>
+    recentArrivals(arrivals, { device: 'Mac', configDir: '.obsidian', here: (path) => !gone.has(path), now }).map((pieces) => pieces.map((p) => (typeof p === 'string' ? p : `[${p.name}]`)).join(''));
+
+  assert.deepEqual(lines(), []);
+  assert.deepEqual(lines(from('iPhone', 2 * min, 'Home/Groceries.md')), ['From iPhone, 2 minutes ago: [Groceries]']);
+  assert.deepEqual(
+    lines(from('iPhone', 6 * min, 'a.md', 'b.md', 'c.md', 'Groceries.md'), from('iPhone', 4 * min, 'Daily/2026-12-22.md'), from('iPhone', 2 * min, 'Home/Groceries.md')),
+    ['From iPhone, 2 minutes ago: [Groceries], [2026-12-22] and 4 more'],
+  );
+  assert.deepEqual(lines(from('iPhone', 0, 'a.md', 'photo.PNG', 'c.md')), ['From iPhone, just now: [a], [photo.PNG] and [c]'], 'three are named, as "1 more" would be no shorter');
+  assert.deepEqual(
+    lines(from('iPhone', 60 * min, 'a.md'), from('iPad', 30 * min, 'b.md'), from('iPhone', 5 * min, 'c.md'), from('Mac', 1 * min, 'mine.md')),
+    ['From iPhone, 5 minutes ago: [c]', 'From iPad, 30 minutes ago: [b]', 'From iPhone, 1 hour ago: [a]'],
+    'apart when long apart, and without what this device sent',
+  );
+  const settings = Array.from({ length: 12 }, (_, i) => `.obsidian/plugins/p${i}/data.json`);
+  assert.deepEqual(lines(from('iPhone', 2 * min, 'a.md', ...settings)), ['From iPhone, 2 minutes ago: [a] and 12 settings files']);
+  assert.deepEqual(lines(from('iPhone', 2 * min, ...settings.slice(0, 1))), ['From iPhone, 2 minutes ago: 1 settings file']);
+  assert.deepEqual(lines(from('iPhone', 2 * min, 'Old name.md', 'New name.md')), ['From iPhone, 2 minutes ago: [New name]'], 'a file that is gone is not offered');
+  assert.deepEqual(lines(from('iPhone', 2 * min, 'Old name.md', 'Deleted.md')), ['From iPhone, 2 minutes ago: 2 files not on this device now']);
+  const deleted = (ago: number, ...paths: string[]): Arrival => ({ ...from('iPhone', ago, ...paths), deleted: paths });
+  assert.deepEqual(lines(deleted(0, 'a.md', 'b.md')), ['From iPhone, just now: 2 files deleted'], 'files kept here although deleted there did not come in');
+  assert.deepEqual(lines(from('iPhone', 1 * min, 'c.md'), deleted(0, 'a.md')), ['From iPhone, just now: [c]']);
+  assert.deepEqual(lines(from('iPhone', 1 * min, 'Old name.md'), deleted(0, 'a.md')), ['From iPhone, just now: 1 file not on this device now and 1 file deleted']);
+  assert.deepEqual(lines(deleted(1 * min, 'a.md'), from('iPhone', 0, 'a.md')), ['From iPhone, just now: [a]'], 'the newest change to a file counts');
+  assert.deepEqual(lines(from('iPhone', 1 * min, 'a.md'), deleted(0, 'a.md')), ['From iPhone, just now: 1 file deleted']);
+  const eight = lines(...Array.from({ length: 8 }, (_, i) => from(`d${i}`, i * min, 'a.md')));
+  assert.deepEqual([eight.length, eight[0]], [5, 'From d0, just now: [a]'], 'a few rows');
 });

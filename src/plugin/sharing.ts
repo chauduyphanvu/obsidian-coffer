@@ -45,11 +45,13 @@ import { SendSuggestionModal, SuggestionsModal } from './inbox.ts';
 import { MembersModal, ShareOptionsModal } from './people.ts';
 import { hasMembers, mountHint, newShareId, rejoinNeeds, rejoinNote } from './shares.ts';
 import { IDS, formStorage, readOnlyBox, storageFields, trialStore, tryStorage, type Keys } from './setup.ts';
-import { summarize, waitingText, type Problem } from './status.ts';
+import { addedNotice, summarize, waitingText, type Problem } from './status.ts';
 import { ActivityModal } from './timemachine.ts';
 import { WhatsSharedModal, sharedCounts } from './byproperty-ui.ts';
 import { isNote, startProblem, type Survey } from './byproperty.ts';
-import { FolderSuggest, button, buttonRow, choice, field, message, passphraseFields } from './ui.ts';
+import { FolderSuggest, button, buttonRow, choice, field, keepPlace, message, passphraseFields, returnThrough, rowOf } from './ui.ts';
+
+const WAITING = 'Waiting for the current sync to finish…';
 
 /** Files in the vault folder `path`, at any depth; undefined when there is no such folder. */
 function filesIn(app: App, path: string): number | undefined {
@@ -76,6 +78,9 @@ export function renderShares(box: HTMLElement, plugin: CofferPlugin): () => void
     ]);
     if (now === shown) return;
     shown = now;
+    keepPlace(box, () => rows(shares, offers));
+  };
+  const rows = (shares: Share[], offers: Offer[]) => {
     box.empty();
     if (!shares.length) {
       message(
@@ -97,6 +102,7 @@ export function renderShares(box: HTMLElement, plugin: CofferPlugin): () => void
 /** A shared folder another device of this vault offers: added here at the same folder with one tap. */
 function offerRow(box: HTMLElement, plugin: CofferPlugin, offer: Offer): void {
   const el = box.createDiv({ cls: 'coffer-share coffer-offer' });
+  rowOf(el, offer.id);
   const body = el.createDiv({ cls: 'coffer-share-text' });
   body.createDiv({ cls: 'coffer-share-name', text: `Add “${offer.folder}” here too` });
   const { share } = shareFromOffer(offer, '');
@@ -113,6 +119,7 @@ function propertyRow(box: HTMLElement, plugin: CofferPlugin, share: Share): void
   const { text, tone } = plugin.shareStatus(share);
   const name = share.property;
   const el = box.createDiv({ cls: `coffer-share is-${tone}` });
+  rowOf(el, share.id);
   const body = el.createDiv({ cls: 'coffer-share-text' });
   body.createDiv({ cls: 'coffer-share-name', text: name });
   const status = body.createDiv({ cls: 'coffer-share-status' });
@@ -123,7 +130,7 @@ function propertyRow(box: HTMLElement, plugin: CofferPlugin, share: Share): void
   button(actions, "What's shared", () => new WhatsSharedModal(plugin.app, plugin, share).open());
   button(actions, 'Members', () => new MembersModal(plugin.app, plugin, share).open());
   const suggestions = plugin.suggestionCount(share);
-  if (suggestions) button(actions, `Suggestions (${suggestions})`, () => new SuggestionsModal(plugin.app, plugin, share).open(), 'cta');
+  if (suggestions) button(actions, `Suggestions (${suggestions})`, () => new SuggestionsModal(plugin.app, plugin, share).open(), 'cta', 'suggestions');
   if (plugin.targets().includes(share)) button(actions, 'Activity', () => new ActivityModal(plugin.app, plugin, share).open());
   button(actions, 'More…', () => new ShareOptionsModal(plugin.app, plugin, share).open());
   button(actions, 'Stop sharing', () => new StopSharingModal(plugin.app, plugin, share).open());
@@ -133,6 +140,7 @@ function shareRow(box: HTMLElement, plugin: CofferPlugin, share: Share): void {
   if (share.property) return propertyRow(box, plugin, share);
   const { text, tone } = plugin.shareStatus(share);
   const el = box.createDiv({ cls: `coffer-share is-${tone}` });
+  rowOf(el, share.id);
   const body = el.createDiv({ cls: 'coffer-share-text' });
   body.createDiv({ cls: 'coffer-share-name', text: share.folder });
   const status = body.createDiv({ cls: 'coffer-share-status' });
@@ -156,7 +164,7 @@ function shareRow(box: HTMLElement, plugin: CofferPlugin, share: Share): void {
   else if (share.role === 'owner') button(actions, 'Members', () => new MembersModal(plugin.app, plugin, share).open());
   else if (!hasMembers(share)) button(actions, 'Copy invite link', () => new InviteModal(plugin.app, plugin, share).open());
   const suggestions = plugin.suggestionCount(share);
-  if (!share.missing && share.role === 'owner' && suggestions) button(actions, `Suggestions (${suggestions})`, () => new SuggestionsModal(plugin.app, plugin, share).open(), 'cta');
+  if (!share.missing && share.role === 'owner' && suggestions) button(actions, `Suggestions (${suggestions})`, () => new SuggestionsModal(plugin.app, plugin, share).open(), 'cta', 'suggestions');
   if (!share.missing && plugin.canSuggest(share) && plugin.unsentOf(share).length) button(actions, 'Send as a suggestion', () => new SendSuggestionModal(plugin.app, plugin, share).open());
   if (plugin.targets().includes(share)) button(actions, 'Activity', () => new ActivityModal(plugin.app, plugin, share).open());
   // A followed folder has no storage keys or members to manage.
@@ -241,6 +249,10 @@ class InviteModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     c.empty();
     if (this.reading) return this.readingForm(c);
@@ -263,7 +275,7 @@ class InviteModal extends Modal {
         this.error = `Could not copy the link: ${errorText(e)}`;
         this.render();
       }
-    }, 'cta').setDisabled(!this.link);
+    }, 'cta', 'copy').setDisabled(!this.link);
     choice(c, 'For someone who may only read', 'They receive this folder and can not change it. You make a key that can only read, and the link carries that one.', () => {
       this.error = '';
       this.reading = true;
@@ -289,13 +301,12 @@ class InviteModal extends Modal {
       this.readLink = '';
       make.setButtonText('Make the link');
     };
-    if (dav) {
-      field(c, 'User name', { value: k.user }, edited((v) => (k.user = v)));
-      field(c, 'Password', { value: k.password, password: true }, edited((v) => (k.password = v)));
-    } else {
-      field(c, 'Read-only access key ID', { value: k.access }, edited((v) => (k.access = v)));
-      field(c, 'Read-only secret access key', { value: k.secret, password: true }, edited((v) => (k.secret = v)));
-    }
+    const boxes = dav
+      ? [field(c, 'User name', { value: k.user }, edited((v) => (k.user = v))), field(c, 'Password', { value: k.password, password: true }, edited((v) => (k.password = v)))]
+      : [
+          field(c, 'Read-only access key ID', { value: k.access }, edited((v) => (k.access = v))),
+          field(c, 'Read-only secret access key', { value: k.secret, password: true }, edited((v) => (k.secret = v))),
+        ];
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Back', () => {
@@ -303,7 +314,9 @@ class InviteModal extends Modal {
       this.error = '';
       this.render();
     });
-    make = button(row, this.readLink ? 'Copy read-only invite link' : 'Make the link', async () => {
+    let busy = false;
+    const act = async () => {
+      if (busy) return;
       if (this.readLink) {
         try {
           await activeWindow.navigator.clipboard.writeText(this.readLink);
@@ -323,6 +336,7 @@ class InviteModal extends Modal {
           ? 'That is the key this device writes with. Make another one that can only read.'
           : '';
       if (!this.error) {
+        busy = true;
         try {
           this.readLink = await this.plugin.readOnlyInviteLink(share, { ...k, access: k.access.trim(), secret: k.secret.trim(), user: k.user.trim() });
         } catch (e) {
@@ -330,7 +344,9 @@ class InviteModal extends Modal {
         }
       }
       this.render();
-    }, 'cta');
+    };
+    make = button(row, this.readLink ? 'Copy read-only invite link' : 'Make the link', act, 'cta', 'read link');
+    returnThrough(boxes, act);
   }
 }
 
@@ -397,6 +413,10 @@ class StopSharingModal extends Modal {
   }
 
   private render(): void {
+    keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     const c = this.contentEl;
     const s = this.share;
     c.empty();
@@ -529,6 +549,9 @@ export class ShareModal extends Modal {
   private outcome?: { summary?: string; problem?: Problem };
   private error = '';
   private busy = false;
+  private closed = false;
+  /** Adding it, or its first sync, waits for a sync that is running, as the screen says. */
+  private waits = false;
   private unsubscribe?: () => void;
 
   constructor(app: App, plugin: CofferPlugin, start: 'start' | 'join' | 'offer', code = '', offer?: Offer) {
@@ -548,7 +571,12 @@ export class ShareModal extends Modal {
   onOpen(): void {
     this.modalEl.addClass('coffer-modal', 'coffer-share-modal');
     this.unsubscribe = this.plugin.onChange(() => {
+      const waits = this.busy && this.plugin.queued > 0;
       if (this.step === 'syncing') this.render();
+      else if (waits !== this.waits) {
+        this.waits = waits;
+        this.render();
+      }
       if (this.previewWaits && this.step === 'name' && this.plugin.catalog.ready()) this.refreshPreview();
     });
     this.render();
@@ -559,6 +587,7 @@ export class ShareModal extends Modal {
   }
 
   onClose(): void {
+    this.closed = true;
     this.unsubscribe?.();
     window.clearTimeout(this.previewTimer);
     this.contentEl.empty();
@@ -572,12 +601,18 @@ export class ShareModal extends Modal {
   }
 
   private fail(error: string): void {
+    // On these steps it was being added. A check of the storage on an earlier one is given up by closing the window.
+    if (this.closed && (this.step === 'passphrase' || this.step === 'mount')) new Notice(addedNotice(this.byProperty ? this.property : this.folder, { error }), 15_000);
     this.error = error;
     this.busy = false;
     this.render();
   }
 
   private render(): void {
+    if (!this.closed) keepPlace(this.contentEl, () => this.draw());
+  }
+
+  private draw(): void {
     this.contentEl.empty();
     if (!this.plugin.configured()) return this.notSetUp();
     const steps: Record<Step, () => void> = {
@@ -594,6 +629,7 @@ export class ShareModal extends Modal {
       done: () => this.doneStep(),
     };
     steps[this.step]();
+    if (this.waits && this.step !== 'syncing') this.contentEl.createEl('p', { cls: 'coffer-progress', text: WAITING });
   }
 
   private intro(text: string): void {
@@ -841,14 +877,15 @@ export class ShareModal extends Modal {
   private storageStep(): void {
     const c = this.contentEl;
     this.setTitle(PROVIDERS.find((p) => p.id === this.provider)!.name);
-    storageFields(c, this.provider, this.form, this.keys, true);
+    returnThrough(Object.values(storageFields(c, this.provider, this.form, this.keys, true)), () => this.connect());
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Back', () => this.go('provider')).setDisabled(this.busy);
-    button(row, this.busy ? 'Checking…' : 'Connect', () => this.connect(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Checking…' : 'Connect', () => this.connect(), 'cta', 'connect').setDisabled(this.busy);
   }
 
   private async connect(): Promise<void> {
+    if (this.busy) return;
     let storage: Storage;
     try {
       storage = shareWith({ ...formStorage(this.provider, this.form, this.keys), id: this.id, folder: this.byProperty ? '' : this.folder, property: this.byProperty ? this.property : '' });
@@ -878,13 +915,13 @@ export class ShareModal extends Modal {
       message(c, this.error);
       const row = buttonRow(c);
       button(row, 'Back', () => this.go(this.sameStorage ? 'where' : 'storage')).setDisabled(this.busy);
-      button(row, this.busy ? 'Starting…' : 'Start sharing', () => this.create(), 'cta').setDisabled(this.busy);
+      button(row, this.busy ? 'Starting…' : 'Start sharing', () => this.create(), 'cta', 'create').setDisabled(this.busy);
       return;
     }
     if (this.exists) {
       this.setTitle('Enter the passphrase');
       this.intro('This location already holds a shared folder. Enter the passphrase it was shared with.');
-      field(c, 'Passphrase', { value: this.passphrase, password: true }, (v) => (this.passphrase = v));
+      field(c, 'Passphrase', { value: this.passphrase, password: true, onEnter: () => this.create() }, (v) => (this.passphrase = v));
       message(c, this.error);
     } else {
       this.setTitle('Your name and a passphrase');
@@ -892,15 +929,21 @@ export class ShareModal extends Modal {
         'Each person you invite gets a link of their own and never needs a passphrase. The passphrase is for your own devices: ' +
           'the link that sets up another of them for this folder is sealed with it. Use a different one from this vault\'s, and keep it in a password manager.',
       );
-      field(c, 'Your name', { value: this.ownerName, placeholder: 'Vu', hint: 'Members see it in the member list and while they wait for your device to confirm theirs.' }, (v) => (this.ownerName = v));
-      passphraseFields(c, { passphrase: this.passphrase, repeat: this.repeat, suggested: this.suggested }, { hint: `At least ${MIN_PASSPHRASE} characters.`, error: this.error, changed: (v) => void Object.assign(this, v) });
+      const name = field(c, 'Your name', { value: this.ownerName, placeholder: 'Vu', hint: 'Members see it in the member list and while they wait for your device to confirm theirs.' }, (v) => (this.ownerName = v));
+      const { passphrase } = passphraseFields(
+        c,
+        { passphrase: this.passphrase, repeat: this.repeat, suggested: this.suggested },
+        { hint: `At least ${MIN_PASSPHRASE} characters.`, error: this.error, changed: (v) => void Object.assign(this, v), onEnter: () => this.create() },
+      );
+      returnThrough([name, passphrase]);
     }
     const row = buttonRow(c);
     button(row, 'Back', () => this.go(this.sameStorage ? 'where' : 'storage')).setDisabled(this.busy);
-    button(row, this.busy ? 'Checking…' : 'Share this folder', () => this.create(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Checking…' : 'Share this folder', () => this.create(), 'cta', 'create').setDisabled(this.busy);
   }
 
   private async create(): Promise<void> {
+    if (this.busy) return;
     if (this.byProperty) return this.createByProperty();
     const problem = passphraseProblem(this.passphrase, this.repeat, this.exists) || (!this.exists && !this.ownerName.trim() ? 'Enter your name, as members will see it.' : '');
     if (problem) return this.fail(problem);
@@ -981,7 +1024,8 @@ export class ShareModal extends Modal {
     // Only a link sealed with a passphrase asks for one. Typing shows or hides the field without drawing the rest again.
     const passphrase = createDiv();
     const showPassphrase = () => passphrase.toggle(!opensAlone(setupCodeFrom(this.code)));
-    const code = field(c, 'Invite link', { value: this.code, multiline: true, placeholder: 'obsidian://coffer?share=…' }, (v) => {
+    const next = () => (opensAlone(setupCodeFrom(this.code)) ? this.openInvite() : box.focus());
+    const code = field(c, 'Invite link', { value: this.code, multiline: true, placeholder: 'obsidian://coffer?share=…', onEnter: next }, (v) => {
       this.code = v;
       showPassphrase();
     });
@@ -996,15 +1040,16 @@ export class ShareModal extends Modal {
       }
     });
     c.appendChild(passphrase);
-    field(passphrase, 'Passphrase', { value: this.passphrase, password: true }, (v) => (this.passphrase = v));
+    const box = field(passphrase, 'Passphrase', { value: this.passphrase, password: true, onEnter: () => this.openInvite() }, (v) => (this.passphrase = v));
     showPassphrase();
     message(c, this.error);
     const row = buttonRow(c);
     button(row, 'Back', () => this.go('start')).setDisabled(this.busy);
-    button(row, this.busy ? 'Opening…' : 'Next', () => this.openInvite(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Opening…' : 'Next', () => this.openInvite(), 'cta', 'open').setDisabled(this.busy);
   }
 
   private async openInvite(): Promise<void> {
+    if (this.busy) return;
     const code = setupCodeFrom(this.code);
     if (!code) return this.fail('Paste the invite link.');
     const kind = codeKind(code);
@@ -1092,10 +1137,11 @@ export class ShareModal extends Modal {
     const row = buttonRow(this.contentEl);
     if (offer) button(row, 'Cancel', () => this.close()).setDisabled(this.busy);
     else button(row, 'Back', () => this.go('join')).setDisabled(this.busy);
-    button(row, this.busy ? 'Adding…' : offer ? 'Add' : 'Join', () => this.join(), 'cta').setDisabled(this.busy);
+    button(row, this.busy ? 'Adding…' : offer ? 'Add' : 'Join', () => this.join(), 'cta', 'join').setDisabled(this.busy);
   }
 
   private async join(): Promise<void> {
+    if (this.busy) return;
     const folder = normalFolder(this.folder);
     const problem = folder ? this.problem(folder) : 'Choose a folder, or type the name of a new one.';
     if (problem) return this.fail(problem);
@@ -1155,16 +1201,22 @@ export class ShareModal extends Modal {
   /** After `share` was added: its first sync, then how it went. */
   private async synced(share: Share): Promise<void> {
     this.share = share;
+    this.waits = this.plugin.running;
     this.go('syncing');
     while (this.plugin.running) await sleep(300);
+    this.waits = false;
     const out = (await this.plugin.sync(true, false, true)).shares?.get(share.id);
     this.outcome = { summary: out?.result && summarize(out.result), problem: out?.problem };
-    this.go('done');
+    if (this.closed) {
+      // Files that could not sync, or a folder gone meanwhile, are no failure of the sync itself.
+      const problem = out?.problem ?? this.plugin.problemsOf(share).find((p) => p.severity === 'critical');
+      new Notice(addedNotice(labelOf(share), { problem }), problem ? 15_000 : undefined);
+    } else this.go('done');
   }
 
   private syncingStep(): void {
     this.setTitle('Syncing…');
-    this.contentEl.createEl('p', { cls: 'coffer-progress', text: this.plugin.progress || 'Connecting to the storage…' });
+    this.contentEl.createEl('p', { cls: 'coffer-progress', text: this.waits ? WAITING : this.plugin.progress || 'Connecting to the storage…' });
     this.intro('The first sync of a large folder can take a while. You can close this window; syncing carries on.');
   }
 

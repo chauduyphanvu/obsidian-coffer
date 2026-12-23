@@ -125,11 +125,13 @@ export function agoText(ms: number): string {
   return `${plural(Math.floor(minutes / (24 * 60)), 'day')} ago`;
 }
 
-export function statusText(d: DeviceStatus, now: number): string {
+/** `seenBeside`: when the device was last seen stands beside this already. */
+export function statusText(d: DeviceStatus, now: number, seenBeside = false): string {
   switch (d.state) {
     case 'current':
       return 'Up to date';
     case 'behind': {
+      if (seenBeside) return `${plural(d.behind, 'change')} behind`;
       // Counted from the other device's last record, so it says how old that is.
       const ago = agoText(now - d.lastSeen);
       return `${plural(d.behind, 'change')} behind${ago === 'just now' ? ' just now' : `, as of ${ago}`}`;
@@ -139,6 +141,28 @@ export function statusText(d: DeviceStatus, now: number): string {
     case 'diverged':
       return `This device and ${d.name} disagree about the sync history. Run "Check synced data for damage".`;
   }
+}
+
+/**
+ * `devices` brought up to date with `commits`, what they sent lately: a device's record is minutes old, and it holds at
+ * least what it made itself. `lastSeq` is the newest commit, on the branch that all of `commits` are on, `line`.
+ */
+export function withCommits(devices: DeviceStatus[], commits: { seq: number; time: number; device: string }[], lastSeq: number, line?: string): DeviceStatus[] {
+  return devices.map((d) => {
+    const own = commits.filter((c) => c.device === d.name);
+    if (!own.length || d.line !== line || d.state === 'diverged') return d;
+    const behind = Math.min(d.behind, Math.max(0, lastSeq - Math.max(...own.map((c) => c.seq))));
+    return { ...d, behind, lastSeen: Math.max(d.lastSeen, ...own.map((c) => c.time)), state: behind ? d.state : 'current' };
+  });
+}
+
+/** Another device in a sentence: "iPhone has everything", "MacBook Air is 3 changes behind, last seen 2 hours ago". `line` is the branch this one is on. */
+export function keepsUpText(d: DeviceStatus, now: number, line?: string): string {
+  if (d.state === 'diverged') return statusText(d, now);
+  const seen = `last seen ${agoText(now - d.lastSeen)}`;
+  if (d.line !== line) return `${d.name} is on ${d.line ? 'another branch' : 'the main line'}, ${seen}`;
+  // A device not seen for days has everything all the same, when nothing changed since.
+  return d.behind ? `${d.name} is ${plural(d.behind, 'change')} behind, ${seen}` : `${d.name} has everything`;
 }
 
 export const statusTone = (d: DeviceStatus): 'ok' | 'warning' | 'critical' => (d.state === 'current' ? 'ok' : d.state === 'diverged' ? 'critical' : 'warning');

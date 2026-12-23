@@ -6,9 +6,12 @@ import { lineDiff, type DiffRegion } from '../core/merge.ts';
 import { ext } from '../core/paths.ts';
 import { DAY } from '../core/retention.ts';
 import { MissingFolderError } from '../core/scopedfs.ts';
-import { errorText, plural } from '../core/text.ts';
-import type { Share } from './settings.ts';
+import { errorText, firstSentence, plural } from '../core/text.ts';
+import type { Deletes } from './deletes.ts';
+import type { GuideTopic } from './guides.ts';
+import type { Share, SiteSettings } from './settings.ts';
 import { NotSendingError, OtherSenderError, VaultNotListedError } from './byproperty.ts';
+import { dayLabel, momentLabel, timeLabel } from './restore.ts';
 import { rejoinNeeds } from './shares.ts';
 
 export function summarize(r: SyncResult): string {
@@ -26,7 +29,7 @@ export function summarize(r: SyncResult): string {
   return parts.join(', ');
 }
 
-export type Action = 'settings' | 'passphrase' | 'resolve-deletes' | 'files' | 'retry' | 'missing-folder' | 'accept-storage' | 'remove-unverified' | 'stop-sharing' | 'whats-shared' | 'repair' | 'switch-main';
+export type Action = 'settings' | 'passphrase' | 'resolve-deletes' | 'files' | 'retry' | 'missing-folder' | 'accept-storage' | 'remove-unverified' | 'stop-sharing' | 'whats-shared' | 'repair' | 'switch-main' | 'start-again';
 
 export interface Problem {
   /** A notice is shown once per id, so the same problem does not nag on every sync. */
@@ -37,8 +40,12 @@ export interface Problem {
   detail: string;
   action?: Action;
   files?: string[];
+  /** For a sync paused before deleting many files: which ones. */
+  deletes?: Deletes;
   /** The id of the shared folder it is about; its actions act on that one. None for the vault's own. */
   share?: string;
+  /** The guide that explains it, where one truly does. */
+  guide?: GuideTopic;
 }
 
 /** A shared folder's folder is gone from this vault. */
@@ -96,6 +103,7 @@ export function lostProblems(lost: { current: string[]; earlier: string[] }): Pr
         `Storage no longer holds data that ${one ? 'this file needs' : 'these files need'}, so other devices cannot download ${them}. ` +
         `Run Repair from a device that has ${them} to store ${one ? 'its' : 'their'} data again.\n${named(current)}`,
       action: 'repair',
+      guide: 'lost-data',
     });
   }
   if (earlier.length) {
@@ -107,6 +115,7 @@ export function lostProblems(lost: { current: string[]; earlier: string[] }): Pr
       detail:
         `Storage no longer holds data that earlier versions of ${one ? 'this file need' : 'these files need'}. ` +
         `${one ? 'Its current version is' : 'Their current versions are'} whole and sync as before.\n${named(earlier)}`,
+      guide: 'lost-data',
     });
   }
   return out;
@@ -134,27 +143,87 @@ export function targetProblems(t: { failure?: Problem; found: Problem[]; conflic
   return out.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1));
 }
 
-export type Tone = 'ok' | 'busy' | 'warning' | 'critical' | 'off';
+/** `waiting`: nothing is wrong, and a change made here is still to be sent. */
+export type Tone = 'ok' | 'waiting' | 'busy' | 'warning' | 'critical' | 'off';
+
+/**
+ * How a place stands with its storage. `sending`: whether a change made here `waits` to be sent, or all were `sent`;
+ * undefined where neither can be said, as on a device that only receives, or before the first sync since the app started.
+ */
+export interface Standing {
+  lastSuccess: number;
+  offline: boolean;
+  sending?: 'waits' | 'sent';
+  /** The settings folder syncs too. No event tells of a change there, so only the notes are known to be `sent`. */
+  settings?: boolean;
+}
+
+/** A synced place, as far as what is changed on this device goes. */
+export interface Sender {
+  /** Set to only receive. */
+  readOnly: boolean;
+  /** A shared folder with members: what this device is in it. */
+  standing?: Pick<MemberStanding, 'mayWrite' | 'waiting'>;
+  /** A change made here since its last sync is to be sent (`Unsent`). */
+  changed: boolean;
+  /** What its last finished sync left to look at. */
+  found: Problem[];
+  /** A sync finished since the app started, so what changed here while it was closed was seen. */
+  synced?: boolean;
+}
+
+/** Whether what is changed here never leaves this device. A member's device that waits to be confirmed sends it once it is. */
+export const keepsChanges = ({ readOnly, standing }: Pick<Sender, 'readOnly' | 'standing'>) => readOnly || (!!standing && !standing.mayWrite && !standing.waiting);
+
+/** What a place's changes made here are (`Standing`). */
+export function sendingOf(p: Sender): Standing['sending'] {
+  if (keepsChanges(p)) return undefined;
+  if (p.changed || p.found.some(isUnsentProblem)) return 'waits';
+  return p.synced ? 'sent' : undefined;
+}
+
+/** The same for the vault and its shared folders together. */
+export function sendingAll(vault: Sender, shares: Sender[]): Standing['sending'] {
+  const all = [vault, ...shares];
+  if (all.some((p) => sendingOf(p) === 'waits')) return 'waits';
+  return !keepsChanges(vault) && all.every((p) => keepsChanges(p) || sendingOf(p)) ? 'sent' : undefined;
+}
 
 /**
  * One line for a shared folder: its worst problem; while it waits for the owner's device to let it send changes, that;
  * otherwise as for any place (`statusText`).
  */
-export function shareLine(problems: Problem[], standing: Pick<MemberStanding, 'waiting' | 'owner'> | undefined, lastSuccess: number, offline: boolean): { text: string; tone: Tone } {
+export function shareLine(problems: Problem[], standing: Pick<MemberStanding, 'waiting' | 'owner'> | undefined, at: Standing, now: number): { text: string; tone: Tone } {
   if (standing?.waiting && !problems.some((p) => p.severity === 'critical')) return { text: waitingText(standing.owner), tone: 'warning' };
-  return statusText(problems, lastSuccess, offline);
+  return statusText(problems, at, now);
 }
 
 /** What a write member's device waits for until the owner's device confirms it; `owner` is the owner's name, '' when not known yet. */
 export const waitingText = (owner: string) => `Waiting for ${owner ? `${owner}'s` : "the owner's"} device to confirm`;
 
-/** One line for a synced place: its worst problem, or when it last synced, whether it is offline and how much there is to review. */
-export function statusText(problems: Problem[], lastSuccess: number, offline: boolean): { text: string; tone: Tone } {
+/** When a sync last finished: the time alone when that was today, otherwise the day in front, like "yesterday 18:05". */
+function syncedAt(time: number, now: number): string {
+  const day = dayLabel(time, now);
+  if (day === 'Today') return timeLabel(time);
+  return `${day === 'Yesterday' ? 'yesterday' : day} ${timeLabel(time)}`;
+}
+
+/** One line for a synced place: its worst problem, or whether what was changed here is sent, whether it is offline and how much there is to review. */
+export function statusText(problems: Problem[], { lastSuccess, offline, sending, settings }: Standing, now: number): { text: string; tone: Tone } {
   const critical = problems.filter((p) => p.severity === 'critical');
   if (critical.length) return { text: critical.length === 1 ? critical[0].title : `${plural(critical.length, 'problem')} need attention`, tone: 'critical' };
-  const when = lastSuccess ? `Synced ${new Date(lastSuccess).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Not synced yet';
+  const waits = !!lastSuccess && sending === 'waits';
+  const at = lastSuccess && syncedAt(lastSuccess, now);
+  const how = !at ? 'Not synced yet' : waits ? 'Changes to send' : sending === 'sent' ? `${settings ? 'All notes sent' : 'All sent'} · ${at}` : `Synced ${at}`;
   const review = problems.length ? `${plural(problems.length, 'thing', 'things')} to review` : '';
-  return { text: [when, offline && 'offline', review].filter(Boolean).join(' · '), tone: problems.length ? 'warning' : 'ok' };
+  return { text: [how, offline && 'offline', review].filter(Boolean).join(' · '), tone: problems.length ? 'warning' : waits ? 'waiting' : 'ok' };
+}
+
+/** The ribbon button beside a status line: its icon, and its label, which says first what pressing it does. */
+export function ribbonButton({ text, tone }: { text: string; tone: Tone }, sending: Standing['sending']): { icon: string; label: string } {
+  if (tone === 'critical' || tone === 'warning') return { icon: 'alert-triangle', label: `Sync: ${text}` };
+  if (tone === 'off' || tone === 'busy') return { icon: 'refresh-cw', label: 'Sync now' };
+  return { icon: sending === 'waits' ? 'upload-cloud' : sending === 'sent' ? 'check-circle' : 'refresh-cw', label: `Sync now (${text[0].toLowerCase()}${text.slice(1)})` };
 }
 
 /** A synced place as a run knows it: the vault ('' for its id), or a shared folder, which names its folder as it is now. */
@@ -225,10 +294,10 @@ export class RunProgress {
   }
 }
 
-/** What the problems screen says when it lists nothing: all in sync, or what keeps that from being so. */
-export function quietText(offline: boolean, waiting: boolean): string {
+/** What the problems screen says when it lists nothing: all in sync, or what keeps that from being so. `settings` as in `Standing`. */
+export function quietText(offline: boolean, waiting: boolean, settings = false): string {
   if (offline) return "Can't reach the storage, so changes made here are not sent and changes from other devices do not arrive. Sync tries again on its own.";
-  return waiting ? 'Changes made here are waiting to be sent.' : 'Everything is in sync.';
+  return waiting ? 'Changes made here are waiting to be sent.' : settings ? 'All notes are in sync.' : 'Everything is in sync.';
 }
 
 /** The settings row for files left in storage: how many, once every synced place has said, otherwise only what the row is. */
@@ -264,6 +333,35 @@ export interface MemberContext {
   ownerName: string;
 }
 
+/** What this device knows of a vault that storage no longer holds, from its last sync. */
+export interface LastHeld {
+  /** How many files the vault held. */
+  files: number;
+  /** Those that were not on this device, by path. */
+  left: string[];
+}
+
+/** The problem of the vault's storage being gone (`describeFailure`), with what this device knows of it and what can be done from here. */
+export function goneVault(p: Problem, held: LastHeld | undefined, lastSuccess: number, receivesOnly: boolean, now: number): Problem {
+  const lines = [p.detail];
+  if (held?.files && lastSuccess) lines.push(`It held ${plural(held.files, 'file')} when this device last synced, ${momentLabel(lastSuccess, now)}.`);
+  if (receivesOnly) lines.push('This device only receives changes. If the vault is not coming back, start again on a device that also sends them.');
+  return { ...p, detail: lines.join('\n'), action: 'start-again' };
+}
+
+/** What starting again from this device's files means, before a yes. `left` is how many files were only in storage. */
+export function startAgainTexts(left: number): string[] {
+  return [
+    'A new synced vault is made in your storage from the files on this device.',
+    'Older versions and deleted files can no longer be brought back.',
+    ...(left
+      ? [`${plural(left, 'file')} ${left === 1 ? 'was' : 'were'} only in storage and not on this device. ${left === 1 ? 'It is' : 'They are'} gone, unless another of your devices has ${left === 1 ? 'it' : 'them'}.`]
+      : []),
+    'Your other devices combine with this one when they next sync. Nothing on them is deleted, and where a file differs, both versions are kept. Settings are combined instead.',
+    'If the old vault is back in storage by then, it is used as it is and nothing is written over it.',
+  ];
+}
+
 /** A sync that threw, described. `member` is set for a shared folder with members, `share` for any shared folder. */
 export function describeFailure(e: unknown, member?: MemberContext, share = false): Problem {
   const message = errorText(e);
@@ -285,8 +383,9 @@ export function describeFailure(e: unknown, member?: MemberContext, share = fals
           severity: 'critical',
           title: "The vault's storage is gone",
           detail:
-            'Sync is stopped. The storage this vault syncs to no longer holds it: its key file, vault.json, is missing, as when the bucket or folder was emptied or deleted. ' +
+            'Sync is stopped. The storage this vault syncs to no longer holds it: its key file, vault.json, is missing, as when the bucket or folder was emptied or deleted, or when its name in the settings was changed. ' +
             'Do not set up sync again until you know why. Your files on this device are untouched.',
+          guide: 'safety-checks',
         };
   }
   if (e instanceof RemovedError) {
@@ -312,6 +411,7 @@ export function describeFailure(e: unknown, member?: MemberContext, share = fals
         (member?.owner
           ? 'Remove the changes that were not signed by a member, and syncing carries on.'
           : `${who} device can remove that change; syncing carries on once it has.`),
+      guide: 'shared-folders',
       ...(member?.owner && { action: 'remove-unverified' as const }),
     };
   }
@@ -345,6 +445,7 @@ export function describeFailure(e: unknown, member?: MemberContext, share = fals
         `This sync would delete ${[e.localDeletes && `${plural(e.localDeletes, 'file')} on this device`, e.remoteDeletes && `${plural(e.remoteDeletes, 'file')} from storage`].filter(Boolean).join(' and ')}. ` +
         'If that was not you, keep the files: nothing is lost yet.',
       action: 'resolve-deletes',
+      guide: 'safety-checks',
     };
   }
   if (e instanceof BranchClosedError) {
@@ -356,6 +457,7 @@ export function describeFailure(e: unknown, member?: MemberContext, share = fals
         'Sync is stopped. The branch this device is on was closed on another device, so nothing more is sent to it. ' +
         'Switch to the main line to carry on: this device then takes the main line’s files, and what it has not sent is merged in there or kept as a copy.',
       action: 'switch-main',
+      guide: 'closed-branch',
     };
   }
   if (e instanceof HistoryError) {
@@ -469,6 +571,7 @@ export function resultProblems(
           : `Over the ${maxFileSizeMB} MB limit set on this device, so they are not synced to or from it. Raise the limit in settings to include them.`,
       files: r.tooLarge,
       action: 'settings',
+      guide: 'what-syncs',
     });
   }
   if (r.unsent.length) {
@@ -487,6 +590,7 @@ export function resultProblems(
             : `This device only receives changes, so what is changed here stays here. ${merged} Turn off Only receive changes in settings to send them.`,
       files: r.unsent,
       action: 'files',
+      ...(suggestTo === undefined && waitingFor === undefined && { guide: 'receives-only' as const }),
     });
   }
   return out;
@@ -501,6 +605,7 @@ function conflictProblem(conflictCopies: string[]): Problem | undefined {
     detail: 'Both versions were kept: the copy has "(conflict …)" in its name. Resolve shows what differs and lets you choose what to keep.',
     files: conflictCopies,
     action: 'files',
+    guide: 'conflicts',
   };
 }
 
@@ -510,8 +615,8 @@ export const isConflictProblem = (p: Problem) => /^(share:[^:]*:)?conflicts:/.te
 /** Files changed here and not sent, the vault's or a shared folder's. */
 export const isUnsentProblem = (p: Problem) => /^(share:[^:]*:)?unsent$/.test(p.id);
 
-/** Why a storage check failed: what to check, in the words of that kind of storage, then the storage's own words. */
-export function connectError(cause: string, storageType: 's3' | 'webdav', write = true): string {
+/** What to check when storage refuses or can not be reached, in the words of that kind of storage; undefined for any other failure. */
+function storageAdvice(cause: string, storageType: 's3' | 'webdav', write: boolean): string | undefined {
   const may = write ? 'read and write' : 'read';
   const advice: Record<string, string> = {
     access:
@@ -521,8 +626,32 @@ export function connectError(cause: string, storageType: 's3' | 'webdav', write 
     bucket: 'Bucket not found. Check its name and the region.',
     offline: "Can't reach the storage. Check the address and the connection.",
   };
-  const kind = describeFailure(new Error(cause)).id;
-  return `${advice[kind] ?? 'Connecting failed.'}\n${cause}`;
+  return advice[describeFailure(new Error(cause)).id];
+}
+
+/** Why a storage check failed: what to check, then the storage's own words. */
+export const connectError = (cause: string, storageType: 's3' | 'webdav', write = true): string =>
+  `${storageAdvice(cause, storageType, write) ?? 'Connecting failed.'}\n${cause}`;
+
+/** Why the website was not looked at or published: as `connectError` where storage is the reason. Coffer's own reasons say what to do already. */
+export function publishError(cause: string, storageType: 's3' | 'webdav'): string {
+  const advice = storageAdvice(cause, storageType, true);
+  return advice ? `${advice}\n${cause}` : cause;
+}
+
+/** When the website was last published from here, and that a publish begun since did not finish, unless it is still `publishing`. */
+export function publishedText(site: Pick<SiteSettings, 'lastPublished' | 'unfinished'>, publishing: boolean, now: number): string {
+  const last = site.lastPublished ? `Last published ${momentLabel(site.lastPublished, now)}.` : 'Not published yet.';
+  return site.unfinished && !publishing ? `${last} A publish ${momentLabel(site.unfinished, now)} did not finish.` : last;
+}
+
+/**
+ * The notice when a shared folder was being added and its window was closed before the end: that it is here and in sync,
+ * or why not. `error` is why it was not added, `problem` why its first sync did not go through.
+ */
+export function addedNotice(label: string, { error, problem }: { error?: string; problem?: Problem }): string {
+  if (error !== undefined) return `“${label}” was not added. ${error}`;
+  return problem ? `“${label}” was added, but it is not in sync yet. ${problem.title}. ${firstSentence(problem.detail)}` : `“${label}” was added and is in sync.`;
 }
 
 /** `problems` with the conflict entry made to match `conflictCopies` now, since copies are resolved between syncs. */

@@ -2989,7 +2989,7 @@ test('cli status: a device that is behind says how old its count is, and does no
     a.cli('sync');
     const r = a.run('status');
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /^ {2}phone, CLI on .+, last synced just now: 1 change behind just now$/m);
+    assert.match(r.stdout, /^ {2}phone, CLI on .+, last synced just now: 1 change behind$/m);
     const json = JSON.parse(a.run('status', '--json').stdout) as { devices: Record<string, unknown>[] };
     assert.deepEqual(json.devices.map((d) => [d.name, d.state, d.status]), [['laptop', 'current', 'Up to date'], ['phone', 'behind', '1 change behind just now']]);
   } finally {
@@ -3014,6 +3014,98 @@ test('cli status and export: looking at storage before the first sync makes neit
     assert.deepEqual(readdirSync(join(t.dir, 'remote')), []);
   } finally {
     t.done();
+  }
+});
+
+/** Every file under `dir`, with its bytes. */
+const bytesIn = (dir: string) =>
+  Object.fromEntries((readdirSync(dir, { recursive: true }) as string[]).filter((f) => statSync(join(dir, f)).isFile()).sort().map((f) => [f, readFileSync(join(dir, f), 'base64')]));
+
+test('cli sync: storage that no longer holds the vault stops it and nothing is written; --new-vault starts one from the files here, and a second device loses nothing by it', () => {
+  const a = setup({ deviceName: 'laptop' });
+  const b = setup({ deviceName: 'phone' }, a);
+  const remote = join(a.dir, 'remote');
+  try {
+    put(a.vault, 'same.md', 'same\n');
+    put(a.vault, 'differs.md', 'one\n');
+    a.cli('sync');
+    b.cli('sync');
+    put(b.vault, 'only phone.md', 'phone\n');
+    put(b.vault, 'differs.md', 'phone edit\n');
+    put(a.vault, 'differs.md', 'laptop edit\n');
+    for (const f of readdirSync(remote)) rmSync(join(remote, f), { recursive: true });
+
+    const before = [bytesIn(a.vault), bytesIn(b.vault)];
+    for (const args of [['sync'], ['sync', '--force']]) {
+      const r = a.run(...args);
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /^The storage this syncs to no longer holds its vault: vault\.json is missing\nfind out why before anything else; if the vault is not coming back, run sync --new-vault to start a new one there from the files here\n$/);
+    }
+    assert.equal(b.run('sync').status, 1, 'the other device stops as well');
+    const status = a.run('status');
+    assert.equal(status.status, 1);
+    assert.match(status.stdout, /but it holds no synced vault yet\n$/);
+    assert.deepEqual(readdirSync(remote), []);
+    assert.deepEqual([bytesIn(a.vault), bytesIn(b.vault)], before, 'no file and no state changed');
+
+    const yes = a.run('sync', '--new-vault');
+    assert.equal(yes.status, 0, yes.stderr);
+    assert.match(yes.stdout, /^sent 2, /);
+    const second = b.run('sync');
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(readFileSync(join(b.vault, 'only phone.md'), 'utf8'), 'phone\n');
+    a.cli('sync');
+    for (const t of [a, b]) {
+      const texts = readdirSync(t.vault).filter((f) => f.endsWith('.md')).map((f) => readFileSync(join(t.vault, f), 'utf8')).sort();
+      assert.deepEqual(texts, ['laptop edit\n', 'phone\n', 'phone edit\n', 'same\n'], t.vault);
+    }
+
+    // Storage that holds a vault is used as it is, and this device stays synced with it.
+    const stored = bytesIn(remote);
+    const again = a.run('sync', '--new-vault');
+    assert.equal(again.status, 0, again.stderr);
+    const now = bytesIn(remote);
+    for (const [path, data] of Object.entries(stored)) if (!path.startsWith(`dev${sep}`)) assert.equal(now[path], data, path);
+  } finally {
+    a.done();
+  }
+});
+
+test('cli sync --new-vault: refused on a device that only receives, with a passphrase too short for a new vault, with a wrong --keep-days, and while the storage folder is missing, each time with nothing forgotten', () => {
+  const a = setup({ deviceName: 'laptop' });
+  const reader = setup({ deviceName: 'reader', readOnly: true }, a);
+  const remote = join(a.dir, 'remote');
+  try {
+    put(a.vault, 'n.md', '1\n');
+    a.cli('sync');
+    const state = readFileSync(join(a.vault, '.coffer', 'state.json'), 'utf8');
+    renameSync(remote, `${remote}-kept`);
+    const missing = a.run('sync', '--new-vault');
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /The storage folder \S+ is missing/);
+    mkdirSync(remote);
+    const short = bare(a.dir, ['sync', '--new-vault', `--config=${a.config}`], { COFFER_PASSPHRASE: 'short' });
+    assert.equal(short.status, 1);
+    assert.match(short.stderr, /a new vault needs a passphrase of at least/);
+    const gone = bare(a.dir, ['sync', `--config=${a.config}`], { COFFER_PASSPHRASE: 'short' });
+    assert.match(gone.stderr, /no longer holds its vault/, 'what is wrong is not the passphrase');
+    const receives = reader.run('sync', '--new-vault');
+    assert.equal(receives.status, 1);
+    assert.match(receives.stderr, /^this device only receives changes, so it cannot start a new vault; run sync --new-vault from a device that sends them\n$/);
+    for (const [days, why] of [['0', 'must be a number of days above 0'], ['soon', 'must be a number of days above 0'], ['3', 'needs "sync.deferAboveMB" set']]) {
+      const r = a.run('sync', '--new-vault', `--keep-days=${days}`);
+      assert.equal(r.status, 1);
+      assert.ok(r.stderr.includes(`--keep-days ${why}`), r.stderr);
+    }
+    assert.equal(readFileSync(join(a.vault, '.coffer', 'state.json'), 'utf8'), state);
+    assert.deepEqual(readdirSync(remote), []);
+
+    rmSync(remote, { recursive: true });
+    renameSync(`${remote}-kept`, remote);
+    const back = a.run('sync');
+    assert.equal(back.status, 0, back.stderr);
+  } finally {
+    a.done();
   }
 });
 
